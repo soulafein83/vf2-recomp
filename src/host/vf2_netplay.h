@@ -133,8 +133,13 @@ struct Score
 {
 	int matches[2] = {}, rounds[2] = {};   // between the two players: matches won, and rounds won in them
 	void frame(const model2a &board);
+	// (the same from bytes read before: a frame's rounds and who's in, the adapter's as each frame ran (Online's held reading
+	// from frames run for good only); bytes: those of the board as it is now, false not known for this program
+	void feed(const uint8_t r[3]);
+	static bool bytes(const model2a &board, uint8_t r[3]);
 	int players() const { return playing; }          // (who's in the game, as held: bit 0 player 1, bit 1 player 2)
 	uint8_t players_now() const { return now[2]; }   // (as the RAM has it this frame, not yet held: when one went out)
+	uint8_t rounds_now(int p) const { return now[p]; }   // (a player's rounds won in this match, as the RAM has it this frame)
 	int round_ends = 0;   // (each round's end, any players': a moment no one's in control, while the game shows who won)
 	static constexpr uint32_t ROUNDS_P1 = 0x4f, ROUNDS_P2 = 0x51, PLAYING = 0x4c;   // (work RAM offsets)
 	static constexpr bool known() { return ROUNDS_P1 && ROUNDS_P2 && PLAYING; }
@@ -211,6 +216,7 @@ void run_unheard(model2a &board, const UnheardQueue::Piece &piece);
 class Adapter : public vfnet::Game
 {
 public:
+	std::function<void(uint32_t f)> after_frame;   // (each frame as it runs, a guess or again: its number; the board as it left it)
 	explicit Adapter(model2a &board) : board(board) {}
 	~Adapter() override { board.on_uart_tx = nullptr; }
 
@@ -245,7 +251,10 @@ public:
 	void advance(const uint16_t input[2], bool resim) override;
 	// (the state's hash without its header: that's this board's own bookkeeping, not the game's)
 	uint64_t hash(const std::vector<uint8_t> &state);
-	size_t hash_skip() const override { return model2a::STATE_HEADER; }
+	// (tests, VF2_TEST_DESYNC_AT=F: in this process's first match, from its frame F the hash skips a byte more, so the
+	// two sides' desync check disagrees, as a real desync's would; the game itself the same)
+	size_t hash_skip() const override { return model2a::STATE_HEADER + (test_desync_from && frame >= test_desync_from ? 1 : 0); }
+	uint32_t test_desync_from = 0;
 	// A watched match's snapshot (src/net/watch.h): this build's states (its online version, the state's version and
 	// size); with it, the host's sound bytes of the frames before it (sound_log: each frame's whole messages as its last
 	// run had them, the last SOUND_TAIL), and where its bytes' messages stood, so a watcher loading it runs them through
@@ -265,6 +274,24 @@ public:
 	// bytes under another message's running status): measured in vf2net at 20 ms, delay 0, 20,000 frames, 2-7 cut
 	// short and 1-2 lost a side; now none of either, only a wrong guess's own sounds extra (they can't be taken back)
 	void take_sound(std::vector<uint8_t> &out);
+	uint32_t frame_now() const { return frame; }   // (the frame running now, or the next: tests' logs)
+	// Under rollback (VF3's issue: a player's sound out of step at 228 ms, nearly every frame run again) a frame's messages
+	// go as: the game's effects and voices (note-ons on channel 14) at once the first time a frame runs, a guess's as much
+	// as a certain one's; every other message (the music's cues, controls, notes off, timing: the sound program's state)
+	// only once the frame is run for good (both players' inputs here, `known`), in the frames' order, a frame's effects
+	// after them waiting with them; once a frame is run for good, its effects that went with no guess go then, late (one a
+	// guess sent within SOUND_NEAR frames of it counts as its own, never twice); one a guess sent that the game never made
+	// stays heard. Before, a frame run again sent every message it had that its runs hadn't sent yet: none lost, but a
+	// guess's music cue stayed (the music wrong till its next cue) and a guess's effect a frame off was heard twice.
+	// Without `known` (a watcher, a straight run: every frame for good at once) the messages go as the frames make them.
+	// The frames whose inputs are all here, both players' (the session's other player's inputs come); unset, all of them
+	std::function<uint32_t()> known;
+	static constexpr uint32_t SOUND_NEAR = 4;
+	// what take_sound did, since the match's start (the log's): effects sent once their frame was run for good (none
+	// went with a guess), effects a guess sent that the game never made, frames whose music waited for their inputs (and
+	// how far ahead of them at most), frames whose effects waited behind those
+	struct SoundStats { uint64_t late = 0, stray = 0, held = 0, waited = 0; uint32_t held_most = 0; };
+	SoundStats sound_stats;
 	// The match's boot's bytes for the sound board, a frame's each, whole messages (begin): a sound board made for the match runs a
 	// frame for each with them as it starts, as it would have booted alongside this board, before the match's own
 	std::vector<std::vector<uint8_t>> boot_sound;
@@ -293,8 +320,13 @@ private:
 	bool collecting = false;
 	// per frame (the last 64): where its bytes' messages stood as it started (the running status, an unfinished
 	// message's bytes), from the frame before's last run, and the messages the sound board was sent for it
-	struct sound_frame { uint8_t status = 0; std::vector<uint8_t> part; std::vector<std::vector<uint8_t>> sent; };
+	// (and, once it's run: its messages as its last run made them, whether any is the music's (its first run sent none
+	// then), whether its first run was a guess, the effects a guess sent for it not yet matched with a frame's own)
+	struct sound_frame { uint8_t status = 0; std::vector<uint8_t> part; std::vector<std::vector<uint8_t>> msgs, guessed; bool ran = false, held = false, guess = false; };
 	std::map<uint32_t, sound_frame> sound_frames;
+	uint32_t sound_final = 0;   // (the frames before it settled: their sound sent)
+	void settle_sound(uint32_t f, std::vector<uint8_t> &out);
+	bool take_guessed(uint32_t f, const std::vector<uint8_t> &message);
 	std::vector<uint8_t> check_buf;
 	bool sound_taken = false;
 	bool dropped = false;   // (bytes for the sound board muted with no sound_unheard: none heard since)

@@ -260,10 +260,12 @@ public:
 	const std::vector<u8> &workram() const { return m_workram; }
 	const segas24_tile &tiles() const { return m_tiles; }
 	// Online play's names under the energy bars (hud_names.h), in the 2D picture only, and their flags: "" none
-	void set_hud_names(const std::string names[2], const m2hud::Flag *flags[2] = nullptr)
+	// tags: each player's Rooms 2 room run of wins ("" none; "3 WINS"), over their bar where the game's CHAMPION is
+	// (m2hud::draw_streak, with set_hide_champion)
+	void set_hud_names(const std::string names[2], const m2hud::Flag *flags[2] = nullptr, const std::string *tags = nullptr)
 	{
 		std::lock_guard<std::mutex> lk(m_hud_mx);
-		for (int p = 0; p < 2; p++) { m_hud_names[p] = names[p]; m_hud_flags[p] = flags && flags[p] ? *flags[p] : m2hud::Flag{}; }
+		for (int p = 0; p < 2; p++) { m_hud_names[p] = names[p]; m_hud_flags[p] = flags && flags[p] ? *flags[p] : m2hud::Flag{}; m_hud_tags[p] = tags ? tags[p] : std::string(); }
 	}
 	// where each player's flag goes (hud_names: its place left for the host's sharper one), in the picture's pixels
 	// (width() by HEIGHT): its left, and the box's top; false for none in the picture last made
@@ -321,6 +323,12 @@ public:
 	// the timer, the names, the rounds won, the round calls' text), isn't drawn, nor the names put in it; the backdrop's
 	// maps (2, 3) are, their tiles over the 3D too. The picture only: what's drawn never reaches the board's state
 	void set_hud_hidden(bool hidden) { m_hud_hidden = hidden; }
+	// A Rooms 2 room's match: the game's own CHAMPION n WIN(S) over the energy bars (m2hud::champion_at) and the
+	// CHALLENGER over the other (challenger_at) not drawn, as if map 0 had nothing there, nor what map 0 has in the place of
+	// the room's run of wins (drawn over its holder's bar, in the game's letters: set_hud_names' tags); the rest of the
+	// line (PUSH START BUTTON) as the game draws it. The picture only,
+	// never the board's state (no RAM written): both sides, and a rollback, run the same whatever it is
+	void set_hide_champion(bool hide) { m_hide_champion.store(hide, std::memory_order_relaxed); }
 	// The free camera (model2_video's freecam_*: the picture only, never the board's state): on, the 3D of a stage's
 	// scene (its backdrop up: a fight, the attract's) seen from it, the 2D of maps 0 and 1 (the HUD) not drawn and
 	// the backdrop (maps 2 and 3) moved by its yaw and pitch against the game's camera (from the stage's panorama where
@@ -358,6 +366,7 @@ public:
 	// profile. Takes effect as a cursor next moves onto him: set before the game starts (the
 	// menu restarts it). False for another number, or if the program isn't the one known.
 	bool set_secret_character(int fighter);
+	int select_slot_fighter(int slot) const;   // (the fighter the select's slot 0-9 sets, as its code reads the table (the Secret character's copy or not); -1 not known)
 	// Arcade settings > Debug mode: the arcade's own debug mode, as its secret code gives it (hold Service, then P1 Left, P, K,
 	// Right, Right, Down, P, Up, K, K: bit 14 of 0x508000, which lets the game read all of the board's switches) with
 	// switch 1 on (bit 0 of port G, which turns it on: the CPU load, the polygon count and the hits on the screen; P2
@@ -527,7 +536,7 @@ private:
 	std::vector<u8> m_lumaram, m_m2comm_share;
 	segas24_tile m_tiles;
 	std::mutex m_hud_mx;   // (the names are set by the host while a picture's drawn alongside)
-	std::string m_hud_names[2];
+	std::string m_hud_names[2], m_hud_tags[2];
 	m2hud::Flag m_hud_flags[2];
 	int m_hud_flag_at[2][2] = { { -1, -1 }, { -1, -1 } };
 
@@ -667,6 +676,7 @@ private:
 	void draw_2d(bool polygons, bool parts);
 	bool m_2d_wide = false, m_2d_filter = false;   // what the last draw_2d drew
 	bool m_hud_hidden = false;   // (set_hud_hidden: the host's, read when a picture's 2D is drawn)
+	std::atomic<bool> m_hide_champion{ false };   // (set_hide_champion: the host's, read while a picture's drawn alongside)
 	int m_fc_dx = 0, m_fc_dy = 0;   // (the free camera's move of the backdrop for the picture being drawn: arcade pixels)
 	int m_fc_fx = 0, m_fc_fy = 0;   // (and the rest of it in the render scale's pixels)
 	void freecam_sky_move();

@@ -121,6 +121,9 @@
 // Testing without a display:
 //   VF2_HIDDEN=1         no window on screen, no sound out (the board still runs)
 //   VF2_INTERP=1         the i960 on MAME's interpreter (as --interp)
+//   VF2_UPDATE_URL=u     the update check (update_check.h) asks u, not GitHub's API: http(s)://..., or file://... or a
+//                        path (a JSON file, read as a 200 answer). Still once a day (settings.ini's update_checked); a
+//                        test (VF2_HIDDEN, VF2_QUIT_AFTER) checks only with it set
 //   VF2_QUIT_AFTER=N     quit after N game frames, writing build/host_last.png (the frame) and
 //                        build/host_window.png (the window as drawn); such runs save nothing
 //   VF2_SCRIPT=file      inputs from an input script (src/host/input_script.h), frame by frame
@@ -194,6 +197,7 @@
 //   VF2_TEST_POKE=a=v@f  the work RAM's byte a (hex, from 0x500000) set to v (hex) at game frame f (tests)
 //   VF2_TEST_CHIME_WAV=f the match found chime's sound (the game's coin, made at the start) to f, a .wav
 #include "version.h"      // VF2_VERSION, VF2_DATE (made by the Makefile from git)
+#include "update_check.h"
 #include "../machine/model2a.h"
 #include "../machine/parallel.h"
 #include "romset.h"
@@ -207,6 +211,7 @@
 #include "menu.h"
 #include "crt_colours.h"
 #include "online.h"
+#include "present_rate.h"
 #include "links.h"
 #include "text.h"
 #include "chime.h"
@@ -968,6 +973,12 @@ struct settings
 	bool fs_window = false, fs_exclusive = false;
 	player_controls ctl[2] = { player_controls::defaults(0), player_controls::defaults(1) };
 	std::vector<std::string> pad_mappings;   // pad_mapping lines: SDL mappings made in Controls > Set up buttons (one a pad)
+	// Game > Check for updates (update_check.h; not on Android): at the start, once a day; update_checked the last time
+	// asked (Unix seconds), update_tag and update_url the newer release it found (kept till a check finds this build up
+	// to date: the menu's line on the days not asked), update_seen the one its note was shown for (once)
+	bool update_check = true;
+	int64_t update_checked = 0;
+	std::string update_tag, update_url, update_seen;
 
 	void load(const std::string &path)
 	{
@@ -1002,6 +1013,14 @@ struct settings
 		num("online_room_listed", online.room_who, 0, 2);
 		num("online_rooms_show", online.rooms_show, 0, 2);
 		flag("online_quick_listed", online.quick_listed);
+		if (auto it = kv.find("online_room_rules"); it != kv.end()) {   // (a Rooms 2 room's rules: side dural custom max stage)
+			int a = 0, b = 0, c = 0, d = 0, e = 1, f = 0, g = 0;   // (a 6th: random fighters; beta 2's first lines had 5; a 7th, change: the winner may change character)
+			const int got = sscanf(it->second.c_str(), "%d %d %d %d %d %d %d", &a, &b, &c, &d, &e, &f, &g);
+			if (got >= 5) {
+				online.rule_side = a != 0; online.rule_dural = b != 0; online.rule_custom = c != 0; online.rule_max = std::clamp(d, 0, 32); online.rule_stage = e != 0; online.rule_random = f != 0;
+				online.rule_change = got >= 7 && g != 0;
+			}
+		}
 		num("picture_shape", aspect, 0, N_ASPECTS - 1);
 		num("volume", volume, 0, 100);
 		num("antialiasing", aa, 0, 3);   // 1 off, 0 Low (the 3D's edges smoothed: older builds read 0 as off), 2 and 3 drawn larger
@@ -1081,6 +1100,15 @@ struct settings
 #endif
 		flag("frame_timings", timings);
 		flag("log", log);
+		flag("update_check", update_check);
+		if (auto it = kv.find("update_checked"); it != kv.end()) update_checked = std::max<int64_t>(0, strtoll(it->second.c_str(), nullptr, 10));
+		{
+			update_check::version v;
+			auto tag = kv.find("update_tag"), url = kv.find("update_url"), seen = kv.find("update_seen");
+			if (tag != kv.end() && url != kv.end() && update_check::parse(tag->second, v) && update_check::page_ok(url->second, "vf2-recomp"))
+				update_tag = tag->second, update_url = url->second;
+			if (seen != kv.end() && update_check::parse(seen->second, v)) update_seen = seen->second;
+		}
 		if (auto it = kv.find("language"); it != kv.end()) {   // (one this build doesn't know: auto)
 			tr::choice c;
 			language = tr::choice_from(it->second, c) ? it->second : "auto";
@@ -1112,6 +1140,19 @@ struct settings
 	}
 
 	// False if it couldn't be written (the caller keeps it to save again; said once in the log)
+	// The command line's --scale, --aspect, --fullscreen / --window: for this run only. Saved as settings.ini had them
+	// (a save for anything else, the update check's daily one too, never writes them), unless the player changes that
+	// setting in the menu meanwhile (then it's theirs, saved)
+	struct run_only { bool on = false; int file = 0, given = 0; };
+	run_only arg_scale_, arg_aspect_, arg_full_;
+	void override_for_run(int scale_arg, int aspect_arg, int full_arg)
+	{
+		if (scale_arg) { arg_scale_ = { true, scale, scale_arg }; scale = scale_arg; }
+		if (aspect_arg >= 0) { arg_aspect_ = { true, aspect, aspect_arg }; aspect = aspect_arg; }
+		if (full_arg >= 0) { arg_full_ = { true, int(fullscreen), full_arg }; fullscreen = full_arg != 0; }
+	}
+	static int saved_as(const run_only &r, int now) { return r.on && now == r.given ? r.file : now; }
+
 	bool save(const std::string &path) const
 	{
 		const std::string tmp = path + ".tmp";
@@ -1127,9 +1168,12 @@ struct settings
 		fprintf(f, "# Virtua Fighter 2 settings (the in-game menu writes these)\n");
 		fprintf(f, "settings_version = %d\n", version);
 		fprintf(f, "scale = %d\npicture_shape = %d\nfullscreen = %d\nframe_timings = %d\nvolume = %d\narcade_mode = %d\n"
-				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\nvsync = %d\nframes_in_flight = %d\n", scale, aspect,
-				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin, vsync, frames_in_flight);
+				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\nvsync = %d\nframes_in_flight = %d\n", saved_as(arg_scale_, scale), saved_as(arg_aspect_, aspect),
+				saved_as(arg_full_, int(fullscreen)), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin, vsync, frames_in_flight);
 		if (!log) fprintf(f, "log = 0\n");
+		fprintf(f, "update_check = %d\nupdate_checked = %lld\n", int(update_check), (long long)update_checked);
+		if (!update_tag.empty()) fprintf(f, "update_tag = %s\nupdate_url = %s\n", update_tag.c_str(), update_url.c_str());
+		if (!update_seen.empty()) fprintf(f, "update_seen = %s\n", update_seen.c_str());
 		fprintf(f, "language = %s\n", language.c_str());
 		fprintf(f, "window_scale = %d\n", window_scale);
 		fprintf(f, "hud = %d\nframe_limit = %d\n", int(hud), frame_limit);
@@ -1166,6 +1210,7 @@ struct settings
 		if (!online.fighter.empty()) fprintf(f, "online_fighter = %s\n", online.fighter.c_str());
 		if (!online.room_name.empty()) fprintf(f, "online_room_name = %s\n", online.room_name.c_str());
 		fprintf(f, "online_room_listed = %d\nonline_rooms_show = %d\nonline_quick_listed = %d\n", online.room_who, online.rooms_show, int(online.quick_listed));
+		fprintf(f, "online_room_rules = %d %d %d %d %d %d %d\n", int(online.rule_side), int(online.rule_dural), int(online.rule_custom), online.rule_max, int(online.rule_stage), int(online.rule_random), int(online.rule_change));
 		for (int p = 0; p < 2; p++) ctl[p].save(f, p);
 		for (const std::string &m : pad_mappings) fprintf(f, "pad_mapping = %s\n", m.c_str());
 		const bool flushed = flush_to_disk(f);
@@ -1428,7 +1473,7 @@ int main(int argc, char **argv)
 		if (freopen((data + "/log.txt").c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
 	}
 	sysinfo::tune();
-	fprintf(stderr, "Virtua Fighter 2 Recomp %s (%s, online %s) on %s\n", VF2_VERSION, VF2_DATE, vf2net::online_version(VF2_VERSION).c_str(), sysinfo::describe().c_str());
+	fprintf(stderr, "Virtua Fighter 2 Recomp %s%s%s%s (%s, online %s) on %s\n", VF2_VERSION, *BUILD_MARK ? " (" : "", BUILD_MARK, *BUILD_MARK ? ")" : "", VF2_DATE, vf2net::online_version(VF2_VERSION).c_str(), sysinfo::describe().c_str());
 	if (portable) fprintf(stderr, "portable (%s): everything in %s\n", portable, data.c_str());
 	else if (home.find("/AppTranslocation/") != std::string::npos)   // (macOS runs a downloaded app from a hidden copy until it's moved)
 		fprintf(stderr, "run from macOS's hidden copy of the app (App Translocation): a portable.txt beside it isn't seen until the app is moved with the Finder\n");
@@ -1445,6 +1490,28 @@ int main(int argc, char **argv)
 	// then the command line, win.
 	if (getenv("SteamDeck")) { cfg.fullscreen = true; cfg.aspect = 2; cfg.scale = 2; }
 	cfg.load(settings_path);
+	// Version X is out (update_check.h): GitHub asked on a thread of its own, at most once a day; the answer taken in
+	// the loop below. Only asks: never downloads or installs anything. Not on Android (update_check::AVAILABLE)
+	update_check::checker updates;
+	const uint64_t started_ms = SDL_GetTicks();
+	if (update_check::AVAILABLE) {
+		const char *test_url = getenv("VF2_UPDATE_URL");
+		const int64_t now = int64_t(time(nullptr));
+		update_check::version mine;
+		if (!cfg.update_check) fprintf(stderr, "updates: not checked (Game > Check for updates is Off)\n");
+		else if ((getenv("VF2_HIDDEN") || getenv("VF2_QUIT_AFTER")) && !test_url) {}   // (tests ask nothing, unless pointed somewhere)
+		else if (!update_check::due(cfg.update_checked, now))
+			fprintf(stderr, "updates: checked less than a day ago%s\n", cfg.update_tag.empty() ? "" : (" (" + cfg.update_tag + " was out)").c_str());
+		else if (!test_url && !update_check::parse(VF2_VERSION, mine))
+			fprintf(stderr, "updates: not checked: this build (%s) isn't a release\n", VF2_VERSION);
+		else {
+			const std::string url = test_url ? test_url : update_check::api_url("vf2-recomp", VF2_VERSION);   // (a beta's build: the list, betas too)
+			cfg.update_checked = now;
+			cfg_dirty = true;
+			updates.start(url, std::string("VF2Recomp/") + VF2_VERSION + " (update check)", VF2_VERSION, "vf2-recomp");
+			fprintf(stderr, "updates: asking %s\n", test_url ? "the test's address" : "GitHub");
+		}
+	}
 	// (the menus' language: Game > Language, Auto the system's; only what the menus and the game's own dialogs show
 	// (choosing the ROM, a failed start), never the game, a match or a save)
 	{
@@ -1454,9 +1521,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "the menus' language: %s (Game > Language: %s)\n", tr::code(tr::current()), cfg.language.c_str());
 	}
 	if (cfg.upgraded) cfg.save(settings_path);   // (once: a 20 chosen later is the player's)
-	if (arg_scale) cfg.scale = arg_scale;
-	if (arg_aspect >= 0) cfg.aspect = arg_aspect;
-	if (arg_full >= 0) cfg.fullscreen = arg_full;
+	cfg.override_for_run(arg_scale, arg_aspect, arg_full);   // (--scale, --aspect, --fullscreen / --window: this run's, never saved)
 	if (arg_arcade) cfg.arcade = true;
 	if (arg_music >= 0) cfg.music = arg_music;
 	if (arg_effects >= 0) cfg.effects = arg_effects;
@@ -2068,7 +2133,7 @@ int main(int argc, char **argv)
 	auto aa_fit = [&](int s, int a) { return std::max(1, std::min({ a, 8 / s, scale_most() / std::max(1, s) })); };   // (0, Low: at the scale, the 3D's edges smoothed)
 	m.set_render_scale(scale * aa_fit(scale, aa));
 	m.set_edge_aa(aa == 0);
-	auto aa_now = [&] { return m.render_scale() / std::max(1, scale); };   // the antialiasing in use
+	auto aa_now = [&] { return std::max(1, m.render_scale() / std::max(1, scale)); };   // the antialiasing in use (1 at least: never a division by 0)
 	// The picture's texture, the render scale's size (antialiasing averaged into it): a card that
 	// can't make one that large gets a lower scale.
 	SDL_Texture *tex = nullptr;
@@ -3012,7 +3077,9 @@ int main(int argc, char **argv)
 	// antialiasing it lowered goes back up a step towards the player's, unless a step back up was
 	// lowered again in this run.
 	float test_screen_hz = 0;   // VF2_SCREEN_HZ=n: tests, the governor's screen as n Hz
-	float screen_hz_now = 0;    // (the screen's refresh as the last 2 s window found it: Auto's spare passes)
+	float screen_hz_now = 0;    // (the screen's refresh as the last 2 s window found it: Auto's spare passes; the rate the presents show where slower, present_rate.h)
+	double reported_hz = 0;     // (the Hz the screen says)
+	PresentRate present_rate("VF2_TEST_SCREEN_HZ");
 	int vsync_now = -1;         // (the renderer's vsync as it reports it, looked at with the refresh: -1 not yet)
 	uint64_t gov_from = UINT64_MAX;
 	double test_load_ms = 0, test_load_s = 0;   // VF2_TEST_LOAD=ms:s (tests: a slow start)
@@ -3095,7 +3162,7 @@ int main(int argc, char **argv)
 	};
 	if (!menu.init(win, ren, find_assets(data)))
 		fprintf(stderr, "menu: couldn't load assets/ui (the game runs without it)\n");
-	menu.set_footer(std::string("Virtua Fighter 2 Recomp ") + VF2_VERSION + (*VF2_DATE ? std::string(" · ") + VF2_DATE : ""));
+	menu.set_footer(std::string("Virtua Fighter 2 Recomp ") + VF2_VERSION + (*BUILD_MARK ? std::string(" (") + BUILD_MARK + ")" : std::string()) + (*VF2_DATE ? std::string(" · ") + VF2_DATE : ""));
 	// The render state in use, to the log: at the start, at each change of scale, shape or
 	// antialiasing (the player's or the governor's), each step the governor takes, and as the menu
 	// closes (a fresh start and a run after a change can be told apart from the log alone)
@@ -3384,10 +3451,15 @@ int main(int argc, char **argv)
 	// event loop, where the renderer is at hand to place them (finger's x, y are of the window).
 	touch_controls touch;
 	bool touch_present = false;   // (a touch screen here: asked of SDL once, and a finger means one)
+	// (hotfix 6: SDL 3.4's own pretend devices aren't a screen: "pen_input" (SDL_PEN_TOUCHID, -2) on every machine, its
+	// pen's touch events on by default, and "mouse_input" (SDL_MOUSE_TOUCHID, -1) when the mouse makes touches. Counted, a
+	// desktop with a keyboard had Auto's controls over the game. By value: SDL 3.2's headers have no SDL_PEN_TOUCHID)
+	auto real_touch = [](SDL_TouchID id) { return id != SDL_TouchID(-1) && id != SDL_TouchID(-2); };
 	{
 		int n = 0;
 		SDL_TouchID *devs = SDL_GetTouchDevices(&n);
-		touch_present = n > 0;
+		for (int i = 0; devs && i < n; i++)
+			if (real_touch(devs[i])) touch_present = true;
 		SDL_free(devs);
 	}
 	auto touch_shown = [&] {
@@ -3708,6 +3780,10 @@ int main(int argc, char **argv)
 			{}, {}, [&] { reset_game(); } });
 		p.items.push_back({ tr::G_LOG, tr::G_LOG_HELP,
 			[&] { return on_off(cfg.log); }, [&](int) { cfg.log = !cfg.log; cfg_dirty = true; }, [&] { cfg.log = !cfg.log; cfg_dirty = true; } });
+		if (update_check::AVAILABLE) {   // (Off: no request at all; the main page's line gone at once, the pages made again as a language change's)
+			auto flip = [&] { cfg.update_check = !cfg.update_check; cfg_dirty = true; if (menus_relabelled) menus_relabelled(); };
+			p.items.push_back({ tr::G_UPDATES, tr::G_UPDATES_HELP, [&] { return on_off(cfg.update_check); }, [flip](int) { flip(); }, flip });
+		}
 		p.items.push_back(back_item());
 		return p;
 	};
@@ -4278,11 +4354,16 @@ int main(int argc, char **argv)
 	// ---- Online play (online.h): matches through the session; in a match the board holds the host's NVRAM and
 	// settings, and this player's own wait here ----
 	static Online online(m);
+	online.set_room2_file(data + "/room2.txt");   // (a Rooms 2 room's membership: taken back after a crash, within 30 s)
+	if (const char *r = getenv("VF2_ROOM2_READY")) online.room2_test_ready = r;
+	if (const char *r = getenv("VF2_ROOM2_REGATHER_S")) online.room2_regather_ms = std::max(5.0, atof(r)) * 1000;
 	std::vector<uint8_t> own_backup;
 	uint16_t own_eeprom[64] = {};
 	bool match_on = false, resimmed = false;
 	std::string hud_player[2];   // (a match's: the players' names for the HUD, each shown while they're in the game)
+	std::string hud_tag[2];      // (and a Rooms 2 room's run of wins, "3 WINS", where the game's CHAMPION is)
 	int hud_in_shown = -1;
+	std::string hud_tags_shown[2];
 	bool menu_closed_elsewhere = false;   // (the menu closed by a match starting: its closing's bookkeeping still owed)
 	// The match's sound: a sound board alone (model2a::set_sound_only) on a thread of its own, to the real clock,
 	// fed the bytes the match's board sends its (held: the same on both sides); the queue kept topped up whatever
@@ -4413,7 +4494,17 @@ int main(int argc, char **argv)
 		else sysinfo::note_frame();
 	};
 	online.adapter.settle = [&] { m.render_wait(); };
-	online.adapter.booting = [] { SDL_PumpEvents(); };   // (the boot's seconds: the system doesn't take the game for hung)
+	// (hotfix 5: the boot's seconds, a watcher's (WATCH just pressed) or a seat's: the versus screen and its line drawn on,
+	// never the last picture frozen under it)
+	online.adapter.booting = [&] {
+		SDL_PumpEvents();
+		if (!menu.versus_showing()) return;
+		menu.keep_versus(1.0);
+		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+		SDL_RenderClear(ren);
+		menu.render(false);
+		SDL_RenderPresent(ren);
+	};
 	online.adapter.on_begin = [&] {
 		finish_async(false);
 		ahead = {};
@@ -4440,6 +4531,7 @@ int main(int argc, char **argv)
 		if (online_ready) return;   // (the ROMs' hash for the handshake, once; again after the fighter's kind changed)
 		finish_async(false);
 		const bool random = !cfg.online.fighter.empty();
+		online.release = VF2_VERSION;
 		online.identity = { "vf2", vf2net::online_version(VF2_VERSION) + (random ? vf2net::RANDOM_TAG : ""), vf2net::content_hash(m), "" };   // (the online version, not the release's)
 		// (Random and rooms across Your fighter: the pool, each player's own fighter; and an older build's "+random")
 		online.pool = vf2net::pool_version(vf2net::online_version(VF2_VERSION));
@@ -4457,6 +4549,11 @@ int main(int argc, char **argv)
 	};
 	int online_at = 5;   // (the main page's Online row, as main_page last made it: where a match's end opens the Online page)
 	auto online_row = [&] { return online_at; };
+	// a newer release out, to be said: the check on, nothing online going on (never in or around a match)
+	auto update_out = [&] {
+		return update_check::AVAILABLE && cfg.update_check && update_check::newer(cfg.update_tag, VF2_VERSION) && update_check::page_ok(cfg.update_url, "vf2-recomp") &&
+		       online.phase() == Online::Phase::off && !online.in_room2() && !g_match_board;
+	};
 	auto main_page = [&] {
 		menu_page p{ "", "", {} };
 		if (online.playing() || g_match_board) {   // (the match goes on under the menu; or it's starting, on its board)
@@ -4476,6 +4573,15 @@ int main(int argc, char **argv)
 		p.items.push_back({ tr::P_ONLINE, tr::M_ONLINE_HELP, {}, {}, [&] { menu.push(online_page()); } });
 		p.items.push_back({ tr::P_CONTROLS, tr::M_CONTROLS_HELP, {}, {}, [&] { menu.push(controls_page()); } });
 		p.items.push_back({ tr::P_CHEATS, tr::M_CHEATS_HELP, {}, {}, [&] { menu.push(cheats_page()); } });
+		if (update_out()) {   // (Version X is out: Get it opens the release's page; selected the first time it's seen)
+			const std::string url = cfg.update_url;
+			p.items.push_back({ tr::fill(tr::UPD_OUT, { { "v", update_check::shown(cfg.update_tag) } }), tr::UPD_OUT_HELP, [] { return std::string(tr::UPD_GET); }, {},
+				[url] {
+					if (SDL_OpenURL(url.c_str())) fprintf(stderr, "updates: opened %s\n", url.c_str());
+					else fprintf(stderr, "updates: couldn't open %s: %s\n", url.c_str(), SDL_GetError());
+				} });
+			if (cfg.update_seen != cfg.update_tag) { p.start = int(p.items.size()) - 1; cfg.update_seen = cfg.update_tag; cfg_dirty = true; }
+		}
 		p.items.push_back({ tr::M_QUIT, tr::M_QUIT_HELP, {}, {}, [&] { running = false; } });
 		return p;
 	};
@@ -4541,6 +4647,9 @@ int main(int argc, char **argv)
 	// A step that couldn't run (the other side behind, or keeping in time) takes no input: what was pressed for it
 	// goes with the next one tried, so a tap of Start or Coin then isn't lost
 	uint16_t step_carry = 0;
+	const bool room2_spam = getenv("VF2_ROOM2_SPAM_START") != nullptr;   // (tests: Start pressed over and over in a Rooms 2 room, whatever's on)
+	bool room2_shot = false;   // (VF2_ROOM2_SHOT: the window, the ready check's banner on it)
+	std::string story_shot;    // (VF2_TEST_STORY_AT's shot: the window to build/<this>.png after this pass's drawing)
 	constexpr uint16_t ONE_SHOT = vf2net::START_BUTTON | vf2net::COIN_BUTTON;
 	Online::Phase online_was = Online::Phase::off;
 	std::string online_code_was;   // (the room code: its page made again when the lobby gives it)
@@ -4552,6 +4661,7 @@ int main(int argc, char **argv)
 		match_on = false;
 		msound.stop();
 		{ const std::string none[2]; m.set_hud_names(none); hud_country[0].clear(); hud_country[1].clear(); }
+		for (int p = 0; p < 2; p++) { hud_tag[p].clear(); hud_tags_shown[p].clear(); }
 		if (audio) SDL_ClearAudioStream(audio);
 		menu.set_notice("");
 		menu.set_banner("");
@@ -4579,6 +4689,22 @@ int main(int argc, char **argv)
 			menu.push(online_page());
 		}
 		sync_menu_sound();
+	};
+	// A Rooms 2 room's seat over (or its watched match), the player still in the room: what was the match's shown no
+	// more, but the NVRAM and settings not given back nor the game restarted (the room's next match, watched or played,
+	// comes at once on the match's board; the room left, end_match does it all)
+	auto end_seat = [&] {
+		finish_async(false);
+		if (match_on) fprintf(stderr, "online: Rooms 2: the room's match over for this player at frame %llu; still in the room\n", (unsigned long long)game_frame);
+		match_on = false;
+		msound.stop();
+		{ const std::string none[2]; m.set_hud_names(none); hud_country[0].clear(); hud_country[1].clear(); }
+		for (int p = 0; p < 2; p++) { hud_tag[p].clear(); hud_tags_shown[p].clear(); }
+		if (audio) SDL_ClearAudioStream(audio);
+		menu.set_notice("");
+		menu.hide_versus();
+		menu.set_net("", 0);
+		step_carry = 0;
 	};
 	// The button this player presses for Start, as their pad or keyboard has it (online, Player 1's controls)
 	auto start_button = [&]() -> std::string {
@@ -4609,6 +4735,26 @@ int main(int argc, char **argv)
 		msound.held = online.watch_hushed();
 		Online::Notice n;
 		while (online.next_notice(n)) {
+			if (n.kind == Online::Notice::called) {   // (a Rooms 2 room's line: this player's turn, the ready check: as a match found)
+				if (cfg.online.chime) chime::play(chime_stream, win, audio && !hidden ? float(cfg.volume) / 100.0f : 0.0f, coin.get(), coin_sound::RATE);
+				fprintf(stderr, "online: %s\n", Online::log_masked(n.text.en()).c_str());
+				continue;
+			}
+			if (n.kind == Online::Notice::left_room) { menu.toast(n.text.str(), 8); fprintf(stderr, "online: %s\n", Online::log_masked(n.text.en()).c_str()); continue; }
+			if (n.kind == Online::Notice::watch_failed) {   // (release: a room's watch that never got going: said, the room's page (its WATCH to try again))
+				menu.toast(n.text.str(), 8);
+				fprintf(stderr, "online: %s\n", Online::log_masked(n.text.en()).c_str());
+				menu.hide_versus();
+				if (menu.ready() && !menu.is_open()) {   // (6b: a page the player has open (settings, a key being set) left as it is: the toast says it)
+					menu.open(main_page());
+					menu.select_row(online_row());
+					online_menu::room2_start_on_leave = true;   // (6c: WATCH selected to try again, never READY)
+					menu.push(online_page());
+					online_menu::room2_start_on_leave = false;
+				}
+				continue;
+			}
+			if (n.kind == Online::Notice::tip && online.in_room2()) { menu.toast(n.text.str(), 6); fprintf(stderr, "online: %s\n", Online::log_masked(n.text.en()).c_str()); continue; }
 			if (n.kind == Online::Notice::joined || n.kind == Online::Notice::watching) {
 				const bool watching = n.kind == Online::Notice::watching;
 				if (cfg.online.chime && !watching) chime::play(chime_stream, win, audio && !hidden ? float(cfg.volume) / 100.0f : 0.0f, coin.get(), coin_sound::RATE);
@@ -4639,19 +4785,30 @@ int main(int argc, char **argv)
 					return w;
 				};
 				const std::string ft[2] = { fighter_said(0), fighter_said(1) };
+				if (watching && online.in_room2()) online.room2_next_on();   // (the loser's banner not over the next match)
 				if (watching)
 					menu.show_versus({ tr::VS_PLAYER_1, host, tr::VS_PLAYER_2, guest, tr::WATCHING_BEHIND, tr::WATCHING_HOW_TO_STOP, false, online.player_country(0), online.player_country(1), ft[0], ft[1] });
 				else
 					menu.show_versus({ tr::VS_PLAYER_1_HOST, host, tr::VS_PLAYER_2, guest,
 					                   ms > 0 ? tr::fill(online.via_relay() ? tr::VS_RELAY_MS : tr::VS_DIRECT_MS, { { "ms", std::to_string(ms) } }) : std::string(online.via_relay() ? tr::VS_RELAY : tr::VS_DIRECT),
-					                   online.slow_local() ? tr::VS_MAC_LOCAL : tr::VS_BOTH_PRESS_START, online.via_relay(),
+					                   online.slow_local() ? std::string(tr::VS_MAC_LOCAL) : online.in_room2() ? std::string() : std::string(tr::VS_BOTH_PRESS_START),   // (a room's seat presses Start itself: no "Both press Start" there; the text only, the set-up round it as ever)
+					                   online.via_relay(),
 					                   online.player_country(0), online.player_country(1), ft[0], ft[1] });
 			}
 			fprintf(stderr, "online: %s\n", Online::log_masked(n.text.en()).c_str());
 		}
+		for (int p = 0; p < 2; p++) {   // (a Rooms 2 room's run of wins, over its holder's bar where the game's CHAMPION is, in the game's letters: never translated)
+			const int k = match_on ? online.room2_streak(p) : 0;
+			hud_tag[p] = k > 0 ? std::to_string(k) + (k == 1 ? " WIN" : " WINS") : std::string();
+		}
+		// (and the game's own CHAMPION n WINS over the bars not drawn in a room's match, played or watched: two counts of
+		// wins would disagree, the game's only of this session's; the room's is drawn there. The picture only: the board's state is the same)
+		m.set_hide_champion(match_on && online.in_room2());
 		if (match_on) {   // (each player's name and flag on the HUD only while they're in the game: a side the CPU has, the game's own)
 			const int in = online.players_in_game();
-			if (in != hud_in_shown) {
+			if (in != hud_in_shown || hud_tag[0] != hud_tags_shown[0] || hud_tag[1] != hud_tags_shown[1]) {
+				hud_tags_shown[0] = hud_tag[0];
+				hud_tags_shown[1] = hud_tag[1];
 				hud_in_shown = in;
 				fprintf(stderr, "online: the HUD's names: %s\n", in == 3 ? "both players'" : in == 1 ? "player 1's (player 2 the CPU's)" : in == 2 ? "player 2's (player 1 the CPU's)" : "the game's own (no one in the game yet)");
 				std::string names[2];
@@ -4662,10 +4819,61 @@ int main(int argc, char **argv)
 					if (flags::index_of(hud_country[p]) >= 0) { f[p].w = flags::W / 4; f[p].h = flags::H / 4; }
 				}
 				const m2hud::Flag *fl[2] = { &f[0], &f[1] };
-				m.set_hud_names(names, fl);
+				const std::string tags[2] = { in & 1 ? hud_tag[0] : std::string(), in & 2 ? hud_tag[1] : std::string() };
+				m.set_hud_names(names, fl, tags);
 			}
 		}
-		if ((match_on && !online.playing()) || (g_match_board && !online.playing() && !online.starting())) end_match();   // (ended, left, or never got going)
+		if (online.in_room2()) { if (match_on && !online.playing()) end_seat(); }   // (a room's seat or watched match over: still in the room)
+		else if ((match_on && !online.playing()) || (g_match_board && !online.playing() && !online.starting())) end_match();   // (ended, left, or never got going)
+		{   // (release, items 5 and 7; 6b) in a room, nothing of it on here (no seat starting or on, nothing watched): never a
+			// still picture that looks stuck (P1 keeps the board still in a room). Alone at the table after a match here: the
+			// room's page after a moment ("Waiting for a challenger"), LEAVE ROOM selected (never READY: a mashing player's A
+			// would turn it off); never between YOU LOST and the next versus (R-50), nor while a watch is coming. The menu
+			// closed (or never opened: a room just made over the player's own game), the room's own screen over the board:
+			// this player waiting for a challenger, the two at the table, or "Your turn" connecting (a challenger seated,
+			// waiting for the holder's game, room2_wait_holder); the room's code, Esc for its page (once a spell: then the
+			// menu as ever, Settings and Controls a press away). Opened here and the room's match back on: closed again
+			static uint64_t idle_since = 0;
+			static bool idle_paged = false, idle_opened = false, idle_menu_was = false, idle_pushed = false;
+			const RoomMember *im = online.room2();
+			const bool idle = online.in_room2() && online.phase() == Online::Phase::off && im && im->have_state;
+			const bool alone = idle && im->pos == 0 && (im->has_a != im->has_b);   // (at the table, nobody to play)
+			if (!idle) {
+				if (idle_opened && menu.is_open() && menu.depth() <= 2 && menu.top_name() == tr::P_ONLINE.c_str() && !menu.capturing() &&
+				    (online.watching() || online.starting() || online.playing())) menu.close();
+				idle_since = 0;
+				idle_paged = idle_opened = idle_pushed = false;
+			} else {
+				if (!idle_since) idle_since = SDL_GetTicks();
+				if (!idle_paged && alone && g_match_board && SDL_GetTicks() - idle_since > 3000 && menu.ready()) {
+					idle_paged = true;
+					if (!menu.is_open()) {
+						idle_opened = idle_pushed = true;
+						fprintf(stderr, "online: Rooms 2: alone at the table: the room's page\n");
+						menu.open(main_page());
+						menu.select_row(online_row());
+						online_menu::room2_start_on_leave = true;   // (LEAVE ROOM selected, not READY)
+						menu.push(online_page());
+						online_menu::room2_start_on_leave = false;
+					}
+				} else if (menu.is_open() && !idle_menu_was && !idle_pushed && menu.depth() == 1 && !menu.capturing() && menu.ready()) {
+					idle_pushed = true;   // (Esc: the room's page at once, the menu under it; once a spell)
+					menu.select_row(online_row());
+					online_menu::room2_start_on_leave = true;   // (6c: not opened on READY: an Enter there would make this player AWAY)
+					menu.push(online_page());
+					online_menu::room2_start_on_leave = false;
+				}
+				if (!menu.is_open()) {
+					const bool two = im->has_a && im->has_b, seated = two && im->pos == 0;
+					const std::string left = im->has_a ? im->a.name : std::string("?"), right = im->has_b ? im->b.name : std::string("?");
+					menu.show_versus({ tr::VS_PLAYER_1, left, tr::VS_PLAYER_2, right,
+					                   seated ? std::string(tr::ROOM2_CHIP_YOUR_TURN) + " \xC2\xB7 " + std::string(tr::ST_CONNECTING_OPPONENT) : two ? std::string() : std::string(tr::ROOM2_WAITING),
+					                   tr::fill(tr::ROOM2_CODE, { { "code", online.room_code() } }) + "  \xC2\xB7  " + std::string(tr::ROOM2_IDLE_HINT), false,
+					                   im->has_a ? im->a.country : std::string(), im->has_b ? im->b.country : std::string() }, 1.0);
+				}
+			}
+			idle_menu_was = menu.is_open();
+		}
 		static bool said_interrupted = false;
 		const bool interrupted = online.playing() && online.interrupted() && (said_interrupted || (online.hold_left() <= 6 && !menu.versus_showing()));
 		said_interrupted = interrupted;
@@ -4681,14 +4889,72 @@ int main(int argc, char **argv)
 			fprintf(stderr, "online: to press Start: %s\n", what[wait]);
 		}
 		said_wait = wait;
+		if (online.in_room2() && wait != 3) wait = 0;   // (hotfix 4: in a room, "press Start" only for this player's rematch)
 		const bool press = wait == 1 || wait == 3;
 		// (a room's host, someone in its line: the guest about to make way for them, said for the moment before)
+		std::string r2_name;
+		const int r2_banner = online.room2_banner(r2_name), r2_ready = online.room2_ready_left();
+		const RoomMember *r2m = online.room2();
 		if (online.making_way()) menu.set_banner(tr::BANNER_NEXT_IN_LINE, tr::fill(tr::BANNER_MAKES_WAY, { { "name", online.opponent() } }));
+		else if (r2_ready >= 0) {   // (a Rooms 2 room's ready check: this player called, its seconds counting down)
+			const std::string stays = !r2m ? "" : r2m->holder == "a" ? r2m->a.name : r2m->holder == "b" ? r2m->b.name : r2m->has_a ? r2m->a.name : r2m->b.name;
+			menu.set_banner(tr::fill(tr::ROOM2_GET_READY_N, { { "n", std::to_string(r2_ready) } }), (stays.empty() ? std::string(tr::ROOM2_CHIP_YOUR_TURN) : tr::fill(tr::ROOM2_YOU_PLAY, { { "name", stays } })));   // (hotfix 4: no AWAY hint here, too quick to read; the menu says it)
+			static uint64_t ready_since = 0;
+			static bool shot_taken = false;
+			if (!ready_since) ready_since = SDL_GetTicks();
+			if (getenv("VF2_ROOM2_SHOT") && !shot_taken && SDL_GetTicks() - ready_since > 1000) { shot_taken = true; room2_shot = true; }
+		} else if (r2_banner == 1) menu.set_banner(tr::fill(tr::ROOM2_LOST_NEXT, { { "name", r2_name } }), tr::ROOM2_TO_LINE);
+		// (no HERE COMES A NEW CHALLENGER nor the winner's "you stay on" over the game (2, 4): the versus screen says who's on
+		// next, nothing tacked on between the room's matches)
+		else if (r2_banner == 3) menu.set_banner(tr::ROOM2_YOURE_NEXT);
+		else if (r2_banner == 5 && r2m) menu.set_banner(room2_streak_text(r2m->streak), tr::fill(tr::ROOM2_FORFEIT, { { "name", r2_name } }));
 		else menu.set_banner(press ? std::string(tr::BANNER_PRESS) : wait ? tr::fill(tr::BANNER_WAITING_FOR, { { "name", online.opponent() } }) : "",
 		                     wait == 2 ? std::string(tr::BANNER_TO_PRESS_START) : wait == 3 ? std::string(tr::BANNER_FOR_REMATCH) : wait == 4 ? std::string(tr::BANNER_TO_PRESS_REMATCH) : "", press ? start_button() : "");
+		if (menu.is_open() && online.in_room2()) menu.set_banner("");   // (a Rooms 2 room's banners never over the menu's buttons: its page says the same)
+		// (a Rooms 2 room's next match, seated or watched, on its way: its versus screen, the two at the table as the lobby has
+		// them, held over the last picture till the match is up, how it's going in its line (connecting, catching up), never a
+		// notice's card come and gone between the room's matches: one versus screen from the seat to the fight)
+		const bool r2_next_vs = r2m && online.in_room2() && r2m->has_a && r2m->has_b && (r2m->phase == "CONNECTING" || r2m->phase == "PLAYING") &&
+		                        !interrupted && (online.starting() || (online.waiting() && r2m->in_seat) || online.watch_between() ||
+		                                         (online.watching() && !online.watch_showing()) ||
+		                                         (online.watching() && r2m->phase == "CONNECTING" && online.watch_still(700)));
+		// (release: a watched match shown runs on while the next pair connects, its ending and replay seen (reno: "let the
+		// replay play a bit longer"); 6b: its frames stopped (side a's stream ends at the loser's out), the versus screen over
+		// it at once, hotfix 4's cover, never a still picture till the 6 s let-go)
+		static uint64_t r2_vs_since = 0;   // (its line says how it's going only after a moment: a quick start never shows "catching up")
+		static int r2_vs_pct = -1;   // (6h: the highest "Catching up n%" said for this match's catch-up: never lower after it, reno's 80, 90, 95, then 0%)
+		static uint64_t r2_vs_match = 0;   // (the match it's for: a new match's catch-up counts from its own start)
+		static bool r2_vs_short = false;   // (that match's catch-up a few seconds' worth when it began: no percentage, its picture in a moment)
+		if (!r2_next_vs) { r2_vs_since = 0; r2_vs_pct = -1; r2_vs_match = 0; r2_vs_short = false; }
+		else if (!r2_vs_since) r2_vs_since = SDL_GetTicks();
+		// (hotfix 2, foops: a watcher in the line who opened the room page saw it flash: the versus screen set again each frame
+		// under it. One owner: the room page while it's open, the versus screen down meanwhile)
+		if (r2_next_vs && menu.is_open()) menu.hide_versus();
+		else if (r2_next_vs) {
+			// (6h: the percentage only while catching up for real, and never down on one versus screen: a joiner's catch-up of the
+			// match over (the lobby's frames of it run out) then the next pair's, from its own start, said as getting the match till
+			// it's past the last said or shown; else the watch's own words: getting the match, its start, over)
+			// (12: the lobby's count grows with the live match as it's caught up, so frame/total dips a little at each answer: the
+			// highest said stays up (never "Getting the match..." back and forth), till this match's watch is over or another's begins)
+			const bool catching = online.watching() && online.watch_has_match() && !online.watch_showing() && !online.watch_between();
+			const int pct = catching && online.watch_catching() ? online.watch_progress() : -1;
+			if (pct >= 0 && online.watch_match_id() != r2_vs_match) {
+				r2_vs_match = online.watch_match_id();
+				r2_vs_pct = -1;
+				r2_vs_short = online.watch_behind() < 300;   // (5 s of frames: the next pair's match just begun, or a moment behind: "1%" then the picture said as getting it)
+			}
+			if (pct > r2_vs_pct && pct > 0 && !r2_vs_short) r2_vs_pct = pct;   // (0%: no frame run yet, said as getting the match)
+			const bool said = catching && r2_vs_pct > 0 && online.watch_match_id() == r2_vs_match;
+			const std::string how = said ? tr::fill(tr::WATCH_CATCHING_UP, { { "pct", std::to_string(r2_vs_pct) } })
+			                       : pct >= 0 ? std::string(tr::WATCH_GETTING)   // (hotfix 5: from WATCH on)
+			                       : SDL_GetTicks() - r2_vs_since < 3000 && !online.watching() ? std::string() : online.watching() ? online.watch_status() : online.status();
+			menu.show_versus({ tr::VS_PLAYER_1, r2m->a.name, tr::VS_PLAYER_2, r2m->b.name, how, online.watching() ? std::string(tr::WATCHING_HOW_TO_STOP) : std::string(),
+			                   false, r2m->a.country, r2m->b.country }, 1.0);
+		}
 		if (interrupted)
 			menu.set_notice(tr::fill(tr::BANNER_WAITING_FOR, { { "name", online.opponent() } }), tr::fill(tr::NOTICE_DROPPED, { { "n", std::to_string(online.hold_left()) } }),
 			                tr::NOTICE_CARRIES_ON);
+		else if (r2_next_vs || (online.in_room2() && online.watch_between())) menu.set_notice("");   // (said in the versus screen's line; between the room's matches nothing)
 		else if (online.starting()) menu.set_notice(tr::NOTICE_STARTING, online.status());
 		else if (online.watch_between()) menu.set_notice(tr::MATCH_OVER, online.watch_status());   // (a watched match over: not its last picture, still)
 		else if (online.watch_between()) menu.set_notice(tr::MATCH_OVER, online.watch_status());   // (a watched match over: not its last picture, still)
@@ -4713,7 +4979,15 @@ int main(int argc, char **argv)
 			else menu.set_net(std::string(), 0);
 		}
 		// the Online page as things change: its rows made again with the phase, its status lines a few times a second
-		if (menu.is_open() && (online.phase() != online_was || online.room_code() != online_code_was) && menu.top_name() == tr::P_ONLINE.c_str() && !menu.capturing())
+		static int room2_was = 0;
+		const int room2_now = online.room2_version();
+		if (menu.is_open() && room2_now != room2_was && menu.top_name() == tr::P_ONLINE.c_str() && !menu.capturing()) {
+			room2_was = room2_now;   // (a Rooms 2 room's page: the table, the line, watching or not)
+			menu.replace(online_page(), -1);
+		} else if (menu.is_open() && online.room2_ready_left() >= 0 && menu.top_name() == tr::P_ONLINE.c_str() && SDL_GetTicks() - online_refresh_t > 250) {
+			online_refresh_t = SDL_GetTicks();   // (its ready check's countdown)
+			menu.refresh();
+		} else if (menu.is_open() && (online.phase() != online_was || online.room_code() != online_code_was) && menu.top_name() == tr::P_ONLINE.c_str() && !menu.capturing())
 			menu.replace(online_page(), -1);
 		else if (menu.is_open() && online.phase() != online_was && !menu.capturing())
 			menu.refresh();
@@ -4970,7 +5244,7 @@ int main(int argc, char **argv)
 		}
 		fc_mouse[0] = fc_mouse[1] = 0;
 		// (tests)
-		const bool stopped_now = suspended || (!online.playing() && (paused || menu.is_open() || online.starting()));
+		const bool stopped_now = suspended || (!online.playing() && (paused || menu.is_open() || online.starting() || online.in_room2()));
 		if (stopped_now) fc_clock_stopped++;
 		const uint64_t clock = game_frame + fc_clock_stopped;
 		if (fc_path.loaded) {
@@ -5054,6 +5328,76 @@ int main(int argc, char **argv)
 				SDL_RaiseWindow(win);
 			}
 		}
+		// Tests, Rooms 2 (docs/netplay.md): VF2_ROOM2_CREATE=1 creates a room at pass 60, as Online > Create room (the code
+		// in log.txt; a lobby without Rooms 2: a room as before); VF2_ROOM2_ENTER=CODE enters that room at pass 60 (its
+		// line, watching its match); VF2_ROOM2_READY=now|esc|away READY or AWAY: Start 1 s into GET READY
+		// (now: seated at once), Esc then (esc: AWAY, the first time), or AWAY as soon as in the room (away); unset: seated
+		// by itself when GET READY's 3 s are up; VF2_ROOM2_FIGHT=win|lose this player's input at the room's table: Start when the match wants it, then
+		// random play (win) or nothing (lose), the loser's Start for a rematch only s seconds after they're out with
+		// VF2_ROOM2_REMATCH_AFTER=s (and with win, VF2_ROOM2_WINNER_IDLE=1: no input once the match is decided, the computer
+		// beating this player, who then presses Start to go on); VF2_ROOM2_LEAVE_AT=N Leave room at pass N; VF2_ROOM2_REGATHER_S=s the room's link
+		// gathered again s seconds after it last was (between seats), not 5 hours; VF2_ROOM2_SHOT=1 the window to
+		// build/host_room2_ready.png 1 s into GET READY; VF2_TEST_STORY_AT=s:open,s:key:K,s:text:T,s:shot:NAME,
+		// s:close,s:leave,s:leaveline,s:joinline,s:closeroom,s:readyon,s:readyoff at s seconds from the start (the Online
+		// page opened, a key, a code typed, the window to build/story_NAME.png, the menu closed, Leave room, Leave line,
+		// Join the line, Close the room, READY: ON / OFF); VF2_TEST_VS_ROUNDS=n online matches first to n rounds (shorter matches); VF2_TEST_NET_DROP=S,D[,N] a
+		// room session's packets dropped from S s for D s, the first N sessions; VF2_TEST_DESYNC_AT=F this process's
+		// first room session's desync check out of step from frame F
+		static const char *test_r2_create = getenv("VF2_ROOM2_CREATE"), *test_r2_enter = getenv("VF2_ROOM2_ENTER");
+		if ((test_r2_create || test_r2_enter) && pass == 60) {
+			online_page();   // (the identity, as opening the Online page sets it)
+			tr::line err;
+			if (getenv("VF2_HOST_PUBLIC")) cfg.online.room_who = 2;
+			if (getenv("VF2_ROOM2_RULE_CHANGE")) cfg.online.rule_change = true;   // (tests: the room made with Winner may change character on)
+			if (!(test_r2_enter ? online.room2_enter(cfg.online, test_r2_enter, err) : online.room2_create(cfg.online, err)))
+				fprintf(stderr, "online: (test) %s\n", err.en().c_str());
+		}
+		if (static const char *la = getenv("VF2_ROOM2_LEAVE_AT"); la && pass == atoll(la) && online.in_room2()) {
+			fprintf(stderr, "online: (test) Leave room\n");
+			online.room2_leave(false);
+		}
+		if (static const char *sa = getenv("VF2_TEST_STORY_AT"); sa) {
+			struct Act { uint64_t ms; std::string what; };
+			static std::vector<Act> acts = [&] {
+				std::vector<Act> v;
+				for (std::string all = std::string(sa) + ","; !all.empty(); all.erase(0, all.find(',') + 1)) {
+					const std::string a = all.substr(0, all.find(','));
+					if (a.find(':') != std::string::npos) v.push_back({ uint64_t(atof(a.c_str()) * 1000), a.substr(a.find(':') + 1) });
+				}
+				return v;
+			}();
+			for (auto it = acts.begin(); it != acts.end();) {
+				if (SDL_GetTicks() < it->ms) { ++it; continue; }
+				const std::string &w = it->what;
+				if (w == "open") { if (menu.is_open()) menu.close(); menu.open(main_page()); menu.select_row(online_row()); menu.push(online_page()); }
+				else if (w == "close") { if (menu.is_open()) menu.close(); }
+				else if (w == "leave") online.room2_leave(false);
+				else if (w == "leaveline" || w == "joinline") online.room2_line(w == "joinline");
+				else if (w == "closeroom") online.room2_close();
+				else if (w == "readyon" || w == "readyoff") online.room2_set_ready(w == "readyon");
+				else if (w.rfind("shot:", 0) == 0) story_shot = "story_" + w.substr(5);
+				else if (w.rfind("text:", 0) == 0) {   // (typed, as text: a code)
+					static std::deque<std::string> kept;
+					kept.push_back(w.substr(5));
+					SDL_Event te{};
+					te.type = SDL_EVENT_TEXT_INPUT;
+					te.text.text = kept.back().c_str();
+					SDL_PushEvent(&te);
+				} else if (w.rfind("key:", 0) == 0) {
+					const std::string kk = w.substr(4);
+					const SDL_Scancode sc = kk == "esc" ? SDL_SCANCODE_ESCAPE : kk == "up" ? SDL_SCANCODE_UP : kk == "down" ? SDL_SCANCODE_DOWN : kk == "left" ? SDL_SCANCODE_LEFT
+					                        : kk == "right" ? SDL_SCANCODE_RIGHT : kk == "enter" ? SDL_SCANCODE_RETURN : SDL_GetScancodeFromName(kk.c_str());
+					SDL_Event k{};
+					k.type = SDL_EVENT_KEY_DOWN;
+					k.key.scancode = sc;
+					k.key.key = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, true);
+					k.key.down = true;
+					SDL_PushEvent(&k);
+				}
+				fprintf(stderr, "(test) story at %.1f s: %s\n", it->ms / 1000.0, w.c_str());
+				it = acts.erase(it);
+			}
+		}
 		static const char *test_watch = getenv("VF2_WATCH_CODE");
 		if ((test_host_room || test_join_code || test_random || test_watch) && pass == 60) {
 			online_page();   // (the identity, as opening the Online page sets it)
@@ -5129,6 +5473,15 @@ int main(int argc, char **argv)
 		SDL_Event e;
 		const bool menu_was_open = menu.is_open();
 		while (SDL_PollEvent(&e)) {
+			// (a Rooms 2 room's ready check on this player: Start, the keyboard's or a pad's, says ready, whatever's on:
+			// watching, the game alone, or the room's page; the press goes on to whatever else takes it)
+			if (online.room2_ready_left() >= 0) {
+				const player_controls &c = cfg.ctl[0];
+				const bool k = e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.scancode == c.key[C_START] || (c.key2[C_START] != SDL_SCANCODE_UNKNOWN && e.key.scancode == c.key2[C_START]));
+				const bool b = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (e.gbutton.button == SDL_GAMEPAD_BUTTON_START || int(e.gbutton.button) == c.pad[C_START] || int(e.gbutton.button) == c.pad2[C_START]);
+				if ((k || b) && online.room2_ready()) fprintf(stderr, "online: Rooms 2: Start pressed (%s): ready\n", k ? "keyboard" : "pad");
+				// (D-19: no key or button sets AWAY while getting ready; Esc or B opens the menu as ever, its SKIP THIS TURN the way)
+			}
 			// (a Mac's open-URL event, as SDL gives it: a link from the web, the game running or just started by it)
 			if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && links::is_link(e.drop.data)) arg_link = std::string(e.drop.data).substr(0, 64);
 			if (e.type == SDL_EVENT_JOYSTICK_ADDED) give_unknown_sticks();   // (a gamepad's added event follows for one given a layout)
@@ -5180,6 +5533,7 @@ int main(int argc, char **argv)
 			else if (menu.handle_event(e)) continue;
 			else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
 					 e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+				if (!real_touch(e.tfinger.touchID)) continue;   // (a pen's or the mouse's, SDL's own: no touch screen, no controls)
 				touch_present = true;
 				if (touch_shown())
 					touch.finger(ren, win, e.tfinger, e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION);
@@ -5254,7 +5608,11 @@ int main(int argc, char **argv)
 		}
 		// (a match goes on under the menu; one being set up holds the board, which is the match's now;
 		// a phone's app in the background stops it all, the clock forgotten on return)
-		const bool stopped = suspended || (!online.playing() && (paused || menu.is_open() || online.starting()));
+		// (a Rooms 2 room, none of its matches played or watched here now (between seats, connecting, waiting for the next to
+		// watch): the board stays still on its last picture, nothing of the player's reaching it. Run alone it played on from the
+		// match before, and a Start began a match of its own there (the arcade's continue against the winner, the player's keys
+		// on the winner's side), or its select before the seat's session reset it: a match the lobby never seated)
+		const bool stopped = suspended || (!online.playing() && (paused || menu.is_open() || online.starting() || online.in_room2()));
 		int due = 0;
 		bool draw_into_texture = false;   // the newest frame, drawn straight into the texture after the frames
 		bool held = false;                // the newest frame held back by scene sync
@@ -5436,7 +5794,40 @@ int main(int argc, char **argv)
 				uint8_t live[3];
 				const hotkey hk = read_inputs(m, pads, pstate, cfg.ctl, live, touch_shown() ? &touch : nullptr);
 				const uint8_t in0 = uint8_t(ports[input_script::IN0] & ~live[0]), in1 = uint8_t(ports[input_script::IN1] & ~live[1]), in2 = uint8_t(ports[input_script::IN2] & ~live[2]);
-				const uint16_t bits = menu.is_open() || freecam ? 0 : uint16_t(vf2net::pack(in0, in1, 0) | vf2net::pack(in0, in2, 1) | step_carry);
+				uint16_t bits = menu.is_open() || freecam ? 0 : uint16_t(vf2net::pack(in0, in1, 0) | vf2net::pack(in0, in2, 1) | step_carry);
+				static const double r2_away_after = getenv("VF2_ROOM2_AWAY_AFTER") ? atof(getenv("VF2_ROOM2_AWAY_AFTER")) * 1000 : -1;   // (tests: no input at all from s s on: away)
+				const bool r2_away = r2_away_after >= 0 && double(SDL_GetTicks()) >= r2_away_after;
+				if (static const char *rf = getenv("VF2_ROOM2_FIGHT"); rf && !r2_away && online.in_room2() && online.room2()->in_seat && !online.watching()) {
+					// (tests: Start whenever the match wants it from this player (its start, a rematch), tapped; then
+					// random play, or none: the other wins)
+					static uint64_t rng = 0x9E3779B97F4A7C15ull ^ uint64_t(SDL_GetTicksNS());
+					static int tap = 0, hold = 0;
+					static uint16_t held = 0;
+					const int w = online.start_wait();
+					bits = 0;
+					static const double rematch_after = getenv("VF2_ROOM2_REMATCH_AFTER") ? atof(getenv("VF2_ROOM2_REMATCH_AFTER")) * 1000 : 0;
+					static uint64_t out_since = 0;
+					if (w != 3) out_since = 0;
+					else if (!out_since) out_since = SDL_GetTicks();
+					if ((w == 1 || (w == 3 && double(SDL_GetTicks() - out_since) >= rematch_after)) && ++tap % 40 < 6) bits |= vf2net::START_BUTTON;
+					static const bool winner_idle = getenv("VF2_ROOM2_WINNER_IDLE") != nullptr;
+					if (strcmp(rf, "win") == 0 && w != 1 && !(winner_idle && w == 4)) {
+						if (hold-- <= 0) {
+							rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+							uint8_t p = 0;   // (pressed: the port's bits as read_inputs sets them)
+							if ((rng & 3) == 0) p |= PL_LEFT; else if ((rng & 3) == 1) p |= PL_RIGHT;
+							if (((rng >> 2) & 7) == 0) p |= PL_UP; else if (((rng >> 2) & 7) == 1) p |= PL_DOWN;
+							if ((rng >> 5) & 1) p |= PL_PUNCH;
+							if (((rng >> 6) & 3) == 0) p |= PL_KICK;
+							if (((rng >> 8) & 7) == 0) p |= PL_GUARD;
+							held = uint16_t(vf2net::pack(0xff, uint8_t(~p), 0) & ~(vf2net::START_BUTTON | vf2net::COIN_BUTTON));
+							hold = 3 + int((rng >> 12) & 7);
+						}
+						bits |= held;
+					}
+				}
+				if (static uint32_t spam_n = 0; room2_spam && online.in_room2() && ++spam_n % 10 < 3) bits |= vf2net::START_BUTTON;   // (tests: Start pressed over and over)
+				if (r2_away) bits = 0;
 				online.poll(double(SDL_GetTicksNS()) / 1e6);
 				if (hk == hotkey::menu) open_menu();
 				const uint64_t te = SDL_GetTicksNS();
@@ -5853,6 +6244,14 @@ int main(int argc, char **argv)
 				(unsigned long long)flicker.pics, (unsigned long long)flicker.total, flicker.pics ? double(flicker.total) / flicker.pics : 0.0, (unsigned long long)flicker.worst);
 		for (int64_t at : shots_at)
 			if (at == pass) write_window(("build/host_window_at_" + std::to_string(at) + ".png").c_str());
+		if (!story_shot.empty()) { write_window(("build/" + story_shot + ".png").c_str()); story_shot.clear(); }
+		if (static const bool sel_shot = getenv("VF2_ROOM2_SELECT_SHOT") != nullptr; sel_shot) {   // (tests: the window 4 s after each room seat's select ends)
+			static int seen = 0;
+			static uint64_t due = 0;   // (4 s after it: the fighters on screen, the select's end is a black frame)
+			if (online.select_ends() != seen) { seen = online.select_ends(); const int s = atoi(getenv("VF2_ROOM2_SELECT_SHOT")); due = SDL_GetTicks() + uint64_t(s > 1 ? s : 4) * 1000; }   // (the value: its seconds, 4 below 2)
+			if (due && SDL_GetTicks() >= due) { due = 0; write_window(("build/select_end_" + std::to_string(seen) + ".png").c_str()); }
+		}
+		if (room2_shot) { room2_shot = false; write_window("build/host_room2_ready.png"); fprintf(stderr, "(test) the ready check's banner: build/host_room2_ready.png\n"); }
 		// the next frame, if it will be due by the next refresh, run on the game's thread while this
 		// present waits (see emu_job): not for a frame whose picture the test run writes, nor its last
 		bool ran_ahead = false;
@@ -5900,7 +6299,10 @@ int main(int argc, char **argv)
 		}
 		const uint64_t tp = SDL_GetTicksNS();
 		SDL_RenderPresent(ren);
+		present_rate.sleep_after_present();
 		pace.present += SDL_GetTicksNS() - tp;
+		present_rate.after_present(tp, reported_hz, vsync_now == 1 && !hidden);
+		if (reported_hz > 0 && !hidden) screen_hz_now = float(present_rate.rate(reported_hz));
 		pace.passes++;
 		if (!shown) {
 			shown = true;
@@ -6016,10 +6418,13 @@ int main(int argc, char **argv)
 			float screen_hz = hidden ? 120 : 60;
 			if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win))) if (!hidden && dm->refresh_rate > 0) screen_hz = dm->refresh_rate;
 			if (test_screen_hz > 0) screen_hz = test_screen_hz;
+			if (!hidden) screen_hz = float(present_rate.said_hz(screen_hz));
+			if (screen_hz != reported_hz) { present_rate.reset(); reported_hz = screen_hz; }
+			screen_hz = float(present_rate.rate(screen_hz));
 			screen_hz_now = screen_hz;
 			{   // (the log says when it's on or off)
 				int vs = 0;
-				const int on = SDL_GetRenderVSync(ren, &vs) && vs != 0;
+				const int on = present_rate.faked() || (SDL_GetRenderVSync(ren, &vs) && vs != 0);
 				if (on != vsync_now) fprintf(stderr, "vsync: %s\n", on ? "on" : "off (pictures by Display > Frame limit, not one each refresh)");
 				vsync_now = on;
 			}
@@ -6152,6 +6557,20 @@ int main(int argc, char **argv)
 				g3_pics0 = g3.pictures; g3_gpu0 = g3.sum_gpu; g3_cpu0 = g3.sum_cpu; g3_unw0 = g3.unwaited;
 			}
 			pace = pace_window{};
+		}
+		// the update check's answer (update_check.h), logged: a newer release kept for the main page's line; a check
+		// that finds this build up to date forgets an older find. Its note said once, at the start (over the boot or the
+		// attract, never a match), else the main page's line is selected the first time it's seen
+		if (update_check::result u; updates.take(u)) {
+			fprintf(stderr, "updates: %s\n", u.why.c_str());
+			if (u.is == update_check::result::what::newer) { cfg.update_tag = u.tag; cfg.update_url = u.url; cfg_dirty = true; }
+			else if (u.is == update_check::result::what::none && !cfg.update_tag.empty()) { cfg.update_tag.clear(); cfg.update_url.clear(); cfg_dirty = true; }
+		}
+		if (cfg.update_seen != cfg.update_tag && SDL_GetTicks() - started_ms < 30000 && !menu.is_open() && !menu.toast_showing() && update_out()) {
+			menu.toast(tr::fill(tr::UPD_TOAST, { { "v", update_check::shown(cfg.update_tag) } }), 6);
+			fprintf(stderr, "updates: the note said (%s is out)\n", cfg.update_tag.c_str());
+			cfg.update_seen = cfg.update_tag;
+			cfg_dirty = true;
 		}
 		if (SDL_GetTicksNS() >= next_save) {
 			next_save = SDL_GetTicksNS() + 3000000000ull;

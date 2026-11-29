@@ -142,12 +142,14 @@ network, or over a VPN, with no service in between; one side hosts, the other jo
 address and port. Both sides run the same game (the ROM's hash is checked) and the host's Rounds to
 win (vs player), 3 by default.
 
-The lobby — Online's rooms, room codes, Quick match, the count on its card and watching — works: the
-build pins **libcurl** and **mbedTLS** (`tools/android/deps.sh`), packs `libcurl.so` in the APK, and
-sets curl's CA path to Android's own trust store, so the phone talks to the lobby through the same
-`src/net` as the desktop. As on the desktop, the address is given at build time with `.lobby-url`
-(one line, kept out of git) or `VF_LOBBY_URL`; **this fork ships without one, so its APK carries no
-address and those pages say "no lobby"** — Play by address is the way to play. Upstream's own Android
+The lobby — Online's rooms, room codes, Quick match, the count on its card and watching, and since
+v0.1.24 the **Rooms 2** rooms where the winner stays on (the line, READY / AWAY, the winner's streak,
+sharing a room and its settings) — works: the build pins **libcurl** and **mbedTLS**
+(`tools/android/deps.sh`), packs `libcurl.so` in the APK, and sets curl's CA path to Android's own
+trust store, so the phone talks to the lobby through the same `src/net` as the desktop. As on the
+desktop, the address is given at build time with `.lobby-url` (one line, kept out of git) or
+`VF_LOBBY_URL`; **this fork ships without one, so its APK carries no address and those pages say "no
+lobby"** — Play by address is the way to play. Upstream's own Android
 download (mr-finster's releases) is built with the official address in, and has the lobby.
 
 Online's settings (your name, delay, max ping, the match-found chime, Your fighter's random or seed

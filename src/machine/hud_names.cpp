@@ -106,7 +106,129 @@ bool plain_column(const bitmap_rgb32 &top, int x, int y0, int y1)
 	return true;
 }
 
+// each letter outlined in black first, as the game's own are (a pixel round every stroke's, corners too), so it reads
+// over the checker; then the letters over the outlines. x: where the next letter goes, after
+void letters(bitmap_rgb32 &top, const std::string &t, int &x, int ty)
+{
+	int ox2 = x;
+	for (char ch : t) {
+		if (ch == ' ') { ox2 += SPACE; continue; }
+		if (const Glyph *g = glyph(ch))
+			for (int r = 0; r < GH; r++)
+				for (int k = 0; k < GW; k++) {
+					if (g->rows[r][k] != '#') continue;
+					for (int dy = -1; dy <= 1; dy++)
+						for (int dx = -1; dx <= 1; dx++) {
+							const int yy = ty + r + dy, xx = ox2 + k + dx;
+							if (yy >= 0 && yy < top.height() && xx >= 0 && xx < top.width()) top.pix(yy, xx) = OUTLINE;
+						}
+				}
+		ox2 += PITCH;
+	}
+	for (char ch : t) {
+		if (ch == ' ') { x += SPACE; continue; }
+		if (const Glyph *g = glyph(ch))
+			for (int r = 0; r < GH; r++)
+				for (int k = 0; k < GW; k++) {
+					if (g->rows[r][k] != '#') continue;
+					const bool right_edge = k + 1 >= GW || g->rows[r][k + 1] != '#';
+					const bool shine = (r == 0 || g->rows[r - 1][k] != '#') && (k == 0 || g->rows[r][k - 1] != '#');
+					const int yy = ty + r, xx = x + k;
+					if (yy >= 0 && yy < top.height() && xx >= 0 && xx < top.width()) top.pix(yy, xx) = shine ? SHINE : right_edge ? SHADOW : LIT;
+				}
+		x += PITCH;
+	}
+}
+
 } // namespace
+
+bool champion_at(const segas24_tile &t, int side, int &c0, int &c1)
+{
+	// CHAMPION's top row as the game's map has it (its letters' tiles, the palette and priority bits as they come)
+	static constexpr uint16_t WORD[8] = { 0x893c, 0x8945, 0x891b, 0x894c, 0x893e, 0x8901, 0x891b, 0x894d };
+	int p1_first, p2_last;
+	if (!fight_hud(t, p1_first, p2_last)) return false;   // (only over a fight's HUD: never PUSH START BUTTON, FREEPLAY or anything else on rows 1-2)
+	const int from = side ? 35 : 0, to = side ? 63 : 26;   // (either side of the timer's box, columns 27-34)
+	for (int c = from; c + 7 <= to; c++) {
+		bool is = true;
+		for (int k = 0; k < 8 && is; k++) is = code_at(t, 1, c + k) == t.tile_code(WORD[k]);
+		if (!is) continue;
+		// the line to its end: the count and WIN or WINS after it, a column's space between words
+		int end = c + 7;
+		for (int x = end + 1; x <= to; x++) {
+			const bool lit = !blank(code_at(t, 1, x)) || !blank(code_at(t, 2, x));
+			if (lit) end = x;
+			else if (x - end > 1) break;
+		}
+		c0 = c;
+		c1 = end;
+		return true;
+	}
+	return false;
+}
+
+bool streak_place(const segas24_tile &t, int side, int n, int &c0, int &c1)
+{
+	int p1_first, p2_last;
+	if (n <= 0 || !fight_hud(t, p1_first, p2_last)) return false;
+	const int from = side ? 60 - n : 2, to = from + n - 1;
+	c0 = -1;
+	for (int x = std::max(from, side ? 35 : 0); x <= std::min(to, side ? 63 : 26); x++)
+		if (!blank(code_at(t, 1, x)) || !blank(code_at(t, 2, x))) { if (c0 < 0) c0 = x; c1 = x; }
+	return c0 >= 0;
+}
+
+bool challenger_at(const segas24_tile &t, int side, int &c0, int &c1)
+{
+	// only with CHAMPION over the other bar: then this side's rows 1 and 2 hold CHALLENGER and nothing else
+	int o0, o1;
+	if (!champion_at(t, side ^ 1, o0, o1)) return false;
+	const int from = side ? 35 : 0, to = side ? 63 : 26;
+	c0 = -1;
+	for (int x = from; x <= to; x++)
+		if (!blank(code_at(t, 1, x)) || !blank(code_at(t, 2, x))) { if (c0 < 0) c0 = x; c1 = x; }
+	return c0 >= 0;
+}
+
+bool draw_streak(const segas24_tile &t, bitmap_rgb32 &top, int ox, int side, const std::string &text)
+{
+	int p1_first, p2_last;
+	if (text.empty() || !fight_hud(t, p1_first, p2_last)) return false;
+	// The game's own heading letters: each two tiles tall, its top and bottom halves' tiles as the game's table of
+	// them has them (shared halves: 0's top is O's and A's, its bottom 6's and 8's), in CHAMPION's palette (0x89xx)
+	struct Pair { char c; uint16_t top, bottom; };
+	static constexpr Pair HEAD[] = {
+		{ '0', 0x091b, 0x091c }, { '1', 0x091d, 0x091e }, { '2', 0x091f, 0x0920 }, { '3', 0x0921, 0x0922 }, { '4', 0x0923, 0x0924 },
+		{ '5', 0x0925, 0x0926 }, { '6', 0x0927, 0x091c }, { '7', 0x0928, 0x0929 }, { '8', 0x092a, 0x091c }, { '9', 0x091b, 0x092b },
+		{ 'I', 0x0901, 0x091e }, { 'N', 0x094d, 0x0946 }, { 'S', 0x0951, 0x0952 }, { 'W', 0x0956, 0x0957 },
+	};
+	auto pair = [&](char c) -> const Pair * { for (const Pair &q : HEAD) if (q.c == c) return &q; return nullptr; };
+	// hard to the bar's outer end, rows 1 and 2: player 1's from column 2, player 2's to column 59 (the name boxes'
+	// and the bars' outer edges), a letter a column
+	const int y0 = 8, cols = int(text.size());
+	const int x0 = ox + (side ? 60 - cols : 2) * 8;
+	// only if the tiles are there (the HUD's font in the tile graphics, as in every fight): else the names' letters
+	bool ok = true;
+	for (char c : text) {
+		if (c == ' ') continue;
+		const Pair *q = pair(c);
+		if (!q || t.tile_empty(q->top) || t.tile_empty(q->bottom)) { ok = false; break; }
+	}
+	if (!ok) {
+		int x = side ? ox + 60 * 8 - text_width(text) : ox + 2 * 8;
+		letters(top, text, x, y0 + 3);
+		return true;
+	}
+	int x = x0;
+	for (char c : text) {
+		if (const Pair *q = c == ' ' ? nullptr : pair(c)) {
+			t.draw_tile(top, x, y0, uint16_t(0x8000 | q->top));
+			t.draw_tile(top, x, y0 + 8, uint16_t(0x8000 | q->bottom));
+		}
+		x += 8;   // (a space a column, as the game's)
+	}
+	return true;
+}
 
 bool draw(const segas24_tile &tiles, bitmap_rgb32 &top, int ox, const std::string names[2], const Flag *flags[2], int flag_at[2][2])
 {
@@ -188,37 +310,7 @@ bool draw(const segas24_tile &tiles, bitmap_rgb32 &top, int ox, const std::strin
 			put_flag(x);
 			x += fl->w + gap;
 		}
-		// each letter outlined in black first, as the game's own are (a pixel round every stroke's, corners too), so it
-		// reads over the checker; then the letters over the outlines
-		{
-			int ox2 = x;
-			for (char ch : names[p]) {
-				if (ch == ' ') { ox2 += SPACE; continue; }
-				if (const Glyph *g = glyph(ch))
-					for (int r = 0; r < GH; r++)
-						for (int k = 0; k < GW; k++) {
-							if (g->rows[r][k] != '#') continue;
-							for (int dy = -1; dy <= 1; dy++)
-								for (int dx = -1; dx <= 1; dx++) {
-									const int yy = ty + r + dy, xx = ox2 + k + dx;
-									if (yy >= 0 && yy < top.height() && xx >= 0 && xx < top.width()) top.pix(yy, xx) = OUTLINE;
-								}
-						}
-				ox2 += PITCH;
-			}
-		}
-		for (char ch : names[p]) {
-			if (ch == ' ') { x += SPACE; continue; }
-			if (const Glyph *g = glyph(ch))
-				for (int r = 0; r < GH; r++)
-					for (int k = 0; k < GW; k++) {
-						if (g->rows[r][k] != '#') continue;
-						const bool right_edge = k + 1 >= GW || g->rows[r][k + 1] != '#';
-						const bool shine = (r == 0 || g->rows[r - 1][k] != '#') && (k == 0 || g->rows[r][k - 1] != '#');
-						top.pix(ty + r, x + k) = shine ? SHINE : right_edge ? SHADOW : LIT;
-					}
-			x += PITCH;
-		}
+		letters(top, names[p], x, ty);
 		if (fl && p) {   // (player 2's to the right of it)
 			x += gap - (PITCH - GW);
 			put_flag(x);

@@ -87,10 +87,14 @@ struct menu_listener : Rml::EventListener
 		// (a row comes under a still pointer when the rows are made again, a status line's change: that's no choice;
 		// on a Steam Deck the selection kept going back to the row under the pointer)
 		if (ev.GetId() == Rml::EventId::Mouseover && !menu->m_pointer_moved) return;
-		const int i = atoi(e->GetId().c_str() + 1);
+		// (the row as the page is now: the page made again while the left button was down (a room's, as it changed) is
+		// drawn again only at its release, so the row clicked is the one drawn then: found by its id, or else in its place
+		// only if it's the same row there; gone, no click at all (it ran another row's, or read past the rows' end))
+		const int i = menu->row_now(atoi(e->GetId().c_str() + 1));
+		if (i < 0) { if (ev.GetId() == Rml::EventId::Click) menu->m_dropped++; return; }
 		menu->select(i);
 		if (ev.GetId() == Rml::EventId::Click) {
-			const menu_item &it = menu->m_stack.back().items[i];
+			const menu_item &it = menu->m_stack.back().items[size_t(i)];
 			const Rml::Element *t = ev.GetTargetElement();
 			if (it.activate) menu->activate();
 			else if (it.change) menu->click_change(t && t->IsClassSet("back") ? -1 : +1);   // (the "<": down)
@@ -164,15 +168,19 @@ void game_menu::set_net(const net_cells &c)
 	if (name.size() > 10) name = name.substr(0, 9) + "\xE2\x80\xA6";
 	std::string rml = "<div class=\"row\"><div class=\"c name\" style=\"width: 118dp;\"><span class=\"v\">" + escape(name) + "</span><span class=\"dot\">" + (m->mono ? "\xE2\x97\x8F" : "\xE2\x80\xA2") + "</span></div>";   // (a circle of the font: drawn round at any size; Barlow has only the bullet)
 	const std::string watchers = c.watchers > 0 ? cell(tr::CELL_WATCHING.c_str(), std::to_string(std::min(c.watchers, 99999)), 112, "eye") : "";   // (how many watch, if any: drawn only)
-	if (c.watching) {   // (a watched match: one cell, watching and how many, and the score)
+	// (a Rooms 2 room's: who plays next, this player's own name in gold)
+	std::string nx = c.next;
+	if (nx.size() > 10) nx = nx.substr(0, 9) + "\xE2\x80\xA6";
+	const std::string next = c.next.empty() ? "" : cell(tr::ROOM2_TAG_NEXT.c_str(), nx, 150, c.next_me ? "next me" : "next");
+	if (c.watching) {   // (a watched match: one cell, watching and how many, and the score (none in a room's first match of two: who's next instead))
 		rml = "<div class=\"row\"><div class=\"c name\" style=\"width: 166dp;\"><span class=\"v\">" + escape(c.watchers > 0 ? tr::fill(tr::CELL_WATCHING_N, { { "n", std::to_string(std::min(c.watchers, 99999)) } }) : std::string(tr::CELL_WATCHING)) +
-		      "</span><span class=\"dot\">" + (m->mono ? "\xE2\x97\x8F" : "\xE2\x80\xA2") + "</span></div>" + cell("", c.score, 220, "mid") + "</div>";
+		      "</span><span class=\"dot\">" + (m->mono ? "\xE2\x97\x8F" : "\xE2\x80\xA2") + "</span></div>" + (c.score.empty() ? "" : cell("", c.score, 220, "mid")) + next + "</div>";
 		show_net(rml, c.level <= 0 ? "cells good" : "cells fair");
 		return;
 	}
 	if (c.interrupted) rml += cell("", tr::CELL_INTERRUPTED, 222, "lost");
 	else rml += cell(tr::CELL_PING.c_str(), std::to_string(std::min(c.ping, 9999)), 86) + cell(tr::CELL_DELAY.c_str(), std::to_string(c.delay), 76) + cell(tr::CELL_RB.c_str(), std::to_string(c.rollback), 50);
-	rml += cell("", c.relay ? tr::CELL_RELAY : tr::CELL_DIRECT, 78, c.relay ? "via relay" : "via direct") + watchers + "</div>";
+	rml += cell("", c.relay ? tr::CELL_RELAY : tr::CELL_DIRECT, 78, c.relay ? "via relay" : "via direct") + watchers + next + "</div>";
 	if (c.detailed && !c.interrupted)   // (above it: the first row stays where it is either way)
 		rml = "<div class=\"row two\">" + cell(tr::CELL_JITTER.c_str(), num("%.0f", c.jitter), 92) + cell(tr::CELL_RB_AVG.c_str(), num("%.1f", c.rb_avg), 92) +
 		      cell(tr::CELL_AHEAD.c_str(), num("%+.1f", c.ahead), 86) + cell(tr::CELL_FRAME.c_str(), num("%.1f", c.frame_ms), 92) + "</div>" + rml;
@@ -183,8 +191,45 @@ void game_menu::toast(const std::string &text, double seconds)
 {
 	if (!m->overlay) return;
 	if (Rml::Element *e = m->overlay->GetElementById("toast")) e->SetInnerRML(text.empty() ? "" : "<span>" + escape(text) + "</span>");
+	m_toast_text = text;
 	m_toast_until = 0;
 	m_toast_wait = text.empty() ? 0 : seconds;   // (counted from when it can be seen: render)
+	place_note(true);
+}
+
+// Where the note goes, so it's never drawn over other words: over the game at the bottom right as ever; on a page that
+// has a place for it (menu_page::own_note: Rooms 2's room page), there, in place of the page's own help; held back
+// (not shown, its time not counted) while the versus screen or a notice's card is up, whose words it would cover (and
+// such a page's notice card not over it either: its title and line in the page's place, after a note). A
+// banner with a notice's card up goes under the card (#banner.low), not over it; with the versus screen up, between its
+// names and its bar (#banner.vs), whatever the window's height.
+void game_menu::place_note(bool force)
+{
+	if (!m->overlay) return;
+	const bool owns = page_owns_note(), notice = m_notice != "\n\n", hold = m_vs_until || notice, low = notice;
+	const bool over = !m_toast_text.empty() && !owns && !hold;
+	const std::string key = std::string(owns ? "o" : "-") + (over ? "v" : "-") + (low ? "l" : "-") + (m_vs_until ? "s" : "-") + m_toast_text + "\n" + m_notice;
+	if (!force && key == m_note_was) return;
+	m_note_was = key;
+	if (Rml::Element *e = m->overlay->GetElementById("toast")) e->SetProperty("visibility", over ? "visible" : "hidden");
+	if (Rml::Element *e = m->overlay->GetElementById("banner")) { e->SetClass("low", low); e->SetClass("vs", m_vs_until && !low); }
+	// (a notice's card with such a page open: not over it either; its words in the page's place, after a note)
+	if (Rml::Element *e = m->overlay->GetElementById("notice")) e->SetProperty("visibility", notice && !owns ? "visible" : "hidden");
+	if (owns && m->screen) {
+		std::string said = m_toast_text;
+		const bool quiet = said.empty() && notice;
+		if (quiet) {
+			const size_t a = m_notice.find('\n'), b = m_notice.find('\n', a + 1);
+			said = m_notice.substr(0, a);
+			if (const std::string sub = m_notice.substr(a + 1, b - a - 1); !sub.empty()) said += ": " + sub;
+		}
+		if (Rml::Element *e = m->screen->GetElementById("pagenote")) {
+			e->SetInnerRML(said.empty() ? "" : "<span>" + escape(said) + "</span>");
+			e->SetClass("on", !said.empty());
+			e->SetClass("notice", quiet);
+		}
+		if (Rml::Element *e = m->screen->GetElementById("pagehelp")) e->SetProperty("display", said.empty() ? "block" : "none");
+	}
 }
 
 void game_menu::set_notice(const std::string &title, const std::string &sub, const std::string &small)
@@ -198,6 +243,7 @@ void game_menu::set_notice(const std::string &title, const std::string &sub, con
 		               (small.empty() ? "" : "<div class=\"small\">" + escape(small) + "</div>") + "</div>");
 		e->SetProperty("visibility", title.empty() ? "hidden" : "visible");
 	}
+	place_note(true);
 }
 
 void game_menu::set_banner(const std::string &title, const std::string &sub, const std::string &button)
@@ -220,6 +266,13 @@ void game_menu::set_banner(const std::string &title, const std::string &sub, con
 // narrower than 16:9, a Steam Deck's 16:10, 4:3: the screens laid out for 1280 x 720 fit across it whole)
 static float dp_of(int w, int h) { return std::min(float(h) / 720.0f, float(w) / 1280.0f); }
 
+float game_menu::height_dp() const
+{
+	if (!m->ctx) return 720;
+	const Rml::Vector2i d = m->ctx->GetDimensions();
+	return d.x > 0 && d.y > 0 ? float(d.y) / dp_of(d.x, d.y) : 720;
+}
+
 void game_menu::show_versus(const versus &v, double seconds)
 {
 	if (!m->overlay) return;
@@ -231,11 +284,18 @@ void game_menu::show_versus(const versus &v, double seconds)
 	};
 	// (each player's fighter, in a game with a choice of them: under the name, smaller)
 	auto ft = [](const char *side, const std::string &f) { return f.empty() ? std::string() : "<div class=\"ft " + std::string(side) + "\">" + escape(f) + "</div>"; };
-	e->SetInnerRML("<div class=\"fl left\">" + fl(v.left_country) + "</div><div class=\"pl left\">" + escape(v.left_label) + "</div><div class=\"nm left\">" + escape(v.left) + "</div>" + ft("left", v.left_fighter) +
+	const std::string rml = "<div class=\"fl left\">" + fl(v.left_country) + "</div><div class=\"pl left\">" + escape(v.left_label) + "</div><div class=\"nm left\">" + escape(v.left) + "</div>" + ft("left", v.left_fighter) +
 	               "<div class=\"fl right\">" + fl(v.right_country) + "</div><div class=\"pl right\">" + escape(v.right_label) + "</div><div class=\"nm right\">" + escape(v.right) + "</div>" + ft("right", v.right_fighter) +
 	               "<div class=\"badge\"><div>VS</div></div>"
-	               "<div class=\"bar\"><div class=\"line" + std::string(v.relay ? " relay" : "") + "\"><span class=\"dot\"></span>" + escape(v.line) + "</div>"
-	               "<div class=\"sub\">" + escape(v.sub) + "</div></div>");
+	               "<div class=\"bar" + std::string(v.sub.empty() ? " one" : "") + "\"><div class=\"line" + std::string(v.relay ? " relay" : "") + "\"><span class=\"dot\"></span>" + escape(v.line) + "</div>"
+	               "<div class=\"sub\">" + escape(v.sub) + "</div></div>";
+	// (shown already: its time made longer and its words as they are now, never faded out and in again: one versus screen
+	// from a room's seat, or its catching up, to the match itself; the same words not laid out again)
+	const bool on = versus_showing();   // (its fade-in from when it first came: shown again every pass, it never got past it)
+	const auto longer = [&] { m_vs_until = std::max(m_vs_until, SDL_GetTicks() + uint64_t(seconds * 1000)); };
+	if (on && rml == m_vs_rml) { longer(); return; }
+	m_vs_rml = rml;
+	e->SetInnerRML(rml);
 	// (a long name, 10 letters wide ones, made smaller to fit its side: from the edge's 72dp to the badge, 20dp short
 	// of it)
 	m->overlay->UpdateDocument();
@@ -246,6 +306,8 @@ void game_menu::show_versus(const versus &v, double seconds)
 		if (w > room) n->SetProperty("font-size", std::to_string(92 * dp * std::max(0.3f, room / w)) + "px");
 	}
 	e->SetProperty("visibility", "visible");
+	m_vs_under = false;
+	if (on) { longer(); return; }
 	m_vs_from = SDL_GetTicks();
 	m_vs_until = m_vs_from + uint64_t(seconds * 1000);
 }
@@ -357,7 +419,9 @@ std::vector<std::string> game_menu::overflow()
 					if (a->GetDisplay() == Rml::Style::Display::Inline) continue;
 					const Rml::Vector2f p = a->GetAbsoluteOffset(Rml::BoxArea::Border), sz = a->GetBox().GetSize(Rml::BoxArea::Border);
 					if (sz.x <= 0) continue;
-					// (a box that clips what's past its bottom, but not the menu's list of rows: it scrolls)
+					// (a box that clips what's past its bottom, but not the menu's list of rows, nor a screen's list that scrolls: their
+					// rows past their bottom are scrolled away, not cut)
+					if (a->IsClassSet("scrolls")) break;
 					const bool clips = a->GetComputedValues().overflow_y() != Rml::Style::Overflow::Visible && a->GetId() != "rows";
 					if (x0 < p.x - 1.5f || x1 > p.x + sz.x + 1.5f || (clips && (y0 < p.y - 1.5f || y1 > p.y + sz.y + 1.5f)))
 						where = "#" + a->GetId() + "." + a->GetClassNames();
@@ -373,6 +437,131 @@ std::vector<std::string> game_menu::overflow()
 		for (int i = 0; i < e->GetNumChildren(); i++) walk(e->GetChild(i));
 	};
 	for (Rml::ElementDocument *d : docs) if (d && d->IsVisible()) walk(d);
+	return out;
+}
+
+// Lines of text drawn over each other (tests): every line of words on screen, the page's and what's over it (the note,
+// a banner, a notice, the versus screen), as a box from its top to its baseline; two from different elements that
+// cross by more than a couple of pixels each way are said, the first's words over the second's
+std::vector<std::string> game_menu::clashes()
+{
+	std::vector<std::string> out;
+	if (!m->ctx) return out;
+	m->ctx->Update();
+	struct Box { float x0, y0, x1, y1; std::string text; Rml::Element *e; };
+	std::vector<Box> boxes;
+	std::vector<Rml::ElementDocument *> docs;
+	if (m_open) docs.push_back(on_screen() && m->screen ? m->screen : m->doc);
+	if (m->overlay) docs.push_back(m->overlay);
+	// (what an ancestor that clips (overflow not visible: a list scrolled inside its box) shows of a box: false nothing)
+	auto clip = [](Rml::Element *e, float &x0, float &y0, float &x1, float &y1) {
+		for (Rml::Element *a = e->GetParentNode(); a; a = a->GetParentNode()) {
+			const auto &cv = a->GetComputedValues();
+			if (cv.overflow_x() == Rml::Style::Overflow::Visible && cv.overflow_y() == Rml::Style::Overflow::Visible) continue;
+			const Rml::Vector2f p = a->GetAbsoluteOffset(Rml::BoxArea::Padding), sz = a->GetBox().GetSize(Rml::BoxArea::Padding);
+			x0 = std::max(x0, p.x); y0 = std::max(y0, p.y); x1 = std::min(x1, p.x + sz.x); y1 = std::min(y1, p.y + sz.y);
+		}
+		return x1 > x0 && y1 > y0;
+	};
+	std::function<void(Rml::Element *)> walk = [&](Rml::Element *e) {
+		if (!e->IsVisible()) return;
+		if (auto *t = dynamic_cast<Rml::ElementText *>(e)) {
+			const Rml::Vector2f at = t->GetAbsoluteOffset(Rml::BoxArea::Border);
+			for (const auto &ln : t->GetLines()) {
+				if (ln.text.find_first_not_of(" \t\n") == std::string::npos || ln.width <= 0) continue;
+				const float x0 = at.x + ln.position.x, y1 = at.y + ln.position.y, y0 = y1 - t->GetLineHeight() * 0.7f;
+				size_t cut = std::min<size_t>(ln.text.size(), 40);
+				while (cut < ln.text.size() && (uint8_t(ln.text[cut]) & 0xC0) == 0x80) cut--;
+				float bx0 = x0, by0 = y0, bx1 = x0 + float(ln.width), by1 = y1;
+				if (clip(e, bx0, by0, bx1, by1)) boxes.push_back({ bx0, by0, bx1, by1, ln.text.substr(0, cut), e });
+			}
+		}
+		for (int i = 0; i < e->GetNumChildren(); i++) walk(e->GetChild(i));
+	};
+	// (and what's drawn under words of its own, a box with a colour or a gradient (the note, a banner, a notice's card),
+	// over another's words: all but a backdrop the size of the window)
+	struct Card { float x0, y0, x1, y1; Rml::Element *e; };
+	std::vector<Card> cards;
+	const Rml::Vector2i win = m->ctx->GetDimensions();
+	std::function<void(Rml::Element *)> filled = [&](Rml::Element *e) {
+		if (!e->IsVisible()) return;
+		const auto &cv = e->GetComputedValues();
+		const Rml::Vector2f p = e->GetAbsoluteOffset(Rml::BoxArea::Border), sz = e->GetBox().GetSize(Rml::BoxArea::Border);
+		float cx0 = p.x, cy0 = p.y, cx1 = p.x + sz.x, cy1 = p.y + sz.y;
+		if ((cv.has_decorator() || cv.background_color().alpha > 0) && sz.x > 4 && sz.y > 4 && !(sz.x > win.x * 0.9f && sz.y > win.y * 0.9f) && clip(e, cx0, cy0, cx1, cy1))
+			cards.push_back({ cx0, cy0, cx1, cy1, e });
+		for (int i = 0; i < e->GetNumChildren(); i++) filled(e->GetChild(i));
+	};
+	for (Rml::ElementDocument *d : docs) if (d && d->IsVisible()) { walk(d); filled(d); }
+	for (size_t i = 0; i < boxes.size(); i++)
+		for (size_t j = i + 1; j < boxes.size(); j++) {
+			const Box &a = boxes[i], &b = boxes[j];
+			if (a.e == b.e) continue;
+			const float w = std::min(a.x1, b.x1) - std::max(a.x0, b.x0), h = std::min(a.y1, b.y1) - std::max(a.y0, b.y0);
+			if (w > 2 && h > 2) out.push_back("\"" + b.text + "\" over \"" + a.text + "\"");
+		}
+	for (const Card &c : cards)
+		for (const Box &b : boxes) {
+			bool own = false;   // (its own words, or words in a box of its own over it: a key in a banner)
+			for (Rml::Element *a = b.e; a && !own; a = a->GetParentNode()) own = a == c.e;
+			for (Rml::Element *a = c.e->GetParentNode(); a && !own; a = a->GetParentNode()) own = a == b.e->GetParentNode();
+			if (own) continue;
+			const float w = std::min(c.x1, b.x1) - std::max(c.x0, b.x0), h = std::min(c.y1, b.y1) - std::max(c.y0, b.y0);
+			if (w > 2 && h > 2) out.push_back("#" + c.e->GetId() + "." + c.e->GetClassNames() + " over \"" + b.text + "\"");
+		}
+	return out;
+}
+
+std::string game_menu::class_text(const std::string &classes)
+{
+	if (!m->ctx || !m_open) return {};
+	m->ctx->Update();
+	std::vector<std::string> want;
+	for (size_t a = 0, b; a < classes.size(); a = b + 1) { b = classes.find(' ', a); if (b == std::string::npos) b = classes.size(); if (b > a) want.push_back(classes.substr(a, b - a)); }
+	Rml::Element *found = nullptr;
+	std::function<void(Rml::Element *)> find = [&](Rml::Element *e) {
+		if (found) return;
+		bool all = !want.empty();
+		for (const std::string &c : want) all = all && e->IsClassSet(c);
+		if (all) { found = e; return; }
+		for (int i = 0; i < e->GetNumChildren(); i++) find(e->GetChild(i));
+	};
+	if (Rml::ElementDocument *d = on_screen() && m->screen ? m->screen : m->doc) find(d);
+	std::string out;
+	std::function<void(Rml::Element *)> words = [&](Rml::Element *e) {
+		if (auto *t = dynamic_cast<Rml::ElementText *>(e)) out += t->GetText();
+		for (int i = 0; i < e->GetNumChildren(); i++) words(e->GetChild(i));
+	};
+	if (found) words(found);
+	return out;
+}
+
+bool game_menu::row_box(int i, box &out)
+{
+	if (!m->ctx || !m_open) return false;
+	m->ctx->Update();
+	Rml::ElementDocument *d = on_screen() && m->screen ? m->screen : m->doc;
+	Rml::Element *e = d ? d->GetElementById("r" + std::to_string(i)) : nullptr;
+	if (!e || !e->IsVisible()) return false;
+	const Rml::Vector2f p = e->GetAbsoluteOffset(Rml::BoxArea::Border), sz = e->GetBox().GetSize(Rml::BoxArea::Border);
+	out = { p.x, p.y, p.x + sz.x, p.y + sz.y };
+	return true;
+}
+
+std::vector<game_menu::box> game_menu::boxes(const std::string &cls)
+{
+	std::vector<box> out;
+	if (!m->ctx || !m_open) return out;
+	m->ctx->Update();
+	std::function<void(Rml::Element *)> walk = [&](Rml::Element *e) {
+		if (!e->IsVisible()) return;
+		if (e->IsClassSet(cls)) {
+			const Rml::Vector2f p = e->GetAbsoluteOffset(Rml::BoxArea::Border), sz = e->GetBox().GetSize(Rml::BoxArea::Border);
+			out.push_back({ p.x, p.y, p.x + sz.x, p.y + sz.y });
+		}
+		for (int i = 0; i < e->GetNumChildren(); i++) walk(e->GetChild(i));
+	};
+	if (Rml::ElementDocument *d = on_screen() && m->screen ? m->screen : m->doc) walk(d);
 	return out;
 }
 
@@ -551,6 +740,12 @@ void game_menu::pop()
 void game_menu::replace(menu_page p, int sel)
 {
 	if (m_stack.empty()) return;
+	if (sel < 0) {   // (the row selected before, by its id, wherever it is now)
+		const menu_page &was = m_stack.back();
+		const std::string id = m_sel >= 0 && m_sel < int(was.items.size()) ? was.items[size_t(m_sel)].id : std::string();
+		for (size_t i = 0; !id.empty() && i < p.items.size(); i++)
+			if (p.items[i].id == id && !p.items[i].info) { sel = int(i); break; }
+	}
 	m_stack.back() = std::move(p);
 	const menu_page &q = m_stack.back();
 	m_sel = sel >= 0 && sel < int(q.items.size()) && !q.items[sel].info ? sel : first_selectable(q);
@@ -564,7 +759,44 @@ void game_menu::refresh()
 
 void game_menu::build()
 {
+	// (the left button down on a row: the page made again only once it's up, so the click lands on the row it was pressed on.
+	// Made again between the two (a room's page as its state changes, its countdown 4 times a second), the row pressed was
+	// gone by the release and the click went nowhere: a room's buttons sometimes didn't take a click)
+	const bool held = m_test_held >= 0 ? m_test_held != 0 : (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
+	if (m_mouse_down && !held) m_mouse_down = false;   // (its release went elsewhere)
+	if (m_mouse_down) { m_build_pending = true; return; }
+	m_build_pending = false;
+	build_now();
+	// (the pointer where it is, over the rows made again: else the row under a still pointer wasn't known till it moved,
+	// and a click without a move first went nowhere)
+	if (m_mouse_seen && m->ctx) m->ctx->ProcessMouseMove(m_mouse_x, m_mouse_y, 0);
+}
+
+// A row drawn (its element's number) as the page is now (-1 none): the same number unless the page was made again since
+// it was drawn (build held back while the left button is down), then the row by its id, or in its place if that's still
+// the same row (its label); never one past the page's rows, nor a line of text
+int game_menu::row_now(int i) const
+{
+	if (m_stack.empty() || i < 0) return -1;
 	const menu_page &p = m_stack.back();
+	if (m_build_pending) {
+		if (size_t(i) >= m_built.size() || m_built_depth != m_stack.size() || m_built_name != p.name) return -1;
+		const std::string &id = m_built[size_t(i)].first;
+		if (!id.empty()) {
+			i = -1;
+			for (size_t k = 0; k < p.items.size() && i < 0; k++) if (p.items[k].id == id) i = int(k);
+		} else if (size_t(i) >= p.items.size() || p.items[size_t(i)].label != m_built[size_t(i)].second) return -1;
+	}
+	return i >= 0 && size_t(i) < p.items.size() && !p.items[size_t(i)].info ? i : -1;
+}
+
+void game_menu::build_now()
+{
+	const menu_page &p = m_stack.back();
+	m_built.clear();   // (the rows as drawn: row_now)
+	for (const menu_item &it : p.items) m_built.emplace_back(it.id, it.label);
+	m_built_depth = m_stack.size();
+	m_built_name = p.name;
 	const bool scr = p.screen && m->screen;
 	if (m_open) {   // (the page's own document shown, the other hidden)
 		Rml::ElementDocument *show = scr ? m->screen : m->doc, *hide = scr ? m->doc : m->screen;
@@ -576,6 +808,7 @@ void game_menu::build()
 	if (scr) {
 		Rml::Element *root = m->screen->GetElementById("screen");
 		if (!root) return;
+		m_built_h = std::lround(height_dp());
 		root->SetInnerRML(p.screen(m_sel, m_pad));
 		m_pointer_moved = false;
 		// the selected item not on the screen now (the letters, gone with the pad): the page's own first one
@@ -590,6 +823,45 @@ void game_menu::build()
 				if (!p.items[i].info && shown(i)) pick = i;
 			if (pick >= 0 && pick != m_sel) { m_sel = pick; root->SetInnerRML(p.screen(m_sel, m_pad)); }
 		}
+		// (a list that scrolls inside the screen, class "scrolls" (Create room's rules, past its column): where it was kept as
+		// the page is made again, and moved only as far as the selected row needs to be all in it)
+		{
+			Rml::ElementList lists;
+			m->screen->GetElementsByClassName(lists, "scrolls");
+			if (m_scroll_page != p.name) { m_scroll_page = p.name; m_scroll_top = 0; }
+			for (Rml::Element *box : lists) {
+				m->screen->UpdateDocument();
+				box->SetScrollTop(m_scroll_top);
+				Rml::Element *e = m->screen->GetElementById("r" + std::to_string(m_sel));
+				bool inside = false;
+				for (Rml::Element *x = e; x && !inside; x = x->GetParentNode()) inside = x == box;
+				// (the page says which row is its first shown, data-row: it counts those above and below for itself)
+				const Rml::String row_at = box->GetAttribute<Rml::String>("data-row", "");
+				if (!row_at.empty() && box->GetNumChildren() > 0) box->SetScrollTop(float(atoi(row_at.c_str())) * box->GetChild(0)->GetOffsetHeight());
+				else if (inside) {
+					const float top = e->GetAbsoluteOffset(Rml::BoxArea::Border).y - box->GetAbsoluteOffset(Rml::BoxArea::Padding).y + box->GetScrollTop();
+					const float hgt = e->GetOffsetHeight(), view = box->GetClientHeight();
+					float at = box->GetScrollTop();   // (in whole rows: never half a row at its top)
+					if (top < at) at = std::floor(top / hgt + 0.01f) * hgt;
+					else if (top + hgt > at + view) at = std::ceil((top + hgt - view) / hgt - 0.01f) * hgt;
+					box->SetScrollTop(at);
+				}
+				m_scroll_top = box->GetScrollTop();
+				// (a row only partly in it (the list's height no whole number of rows) not drawn: never half a row)
+				const float shown_top = box->GetAbsoluteOffset(Rml::BoxArea::Padding).y, shown_bottom = shown_top + box->GetClientHeight();
+				for (int c = 0; c < box->GetNumChildren(); c++) {
+					Rml::Element *row = box->GetChild(c);
+					const float y0 = row->GetAbsoluteOffset(Rml::BoxArea::Border).y, y1 = y0 + row->GetOffsetHeight();
+					row->SetClass("cut", y0 < shown_top - 0.5f || y1 > shown_bottom + 0.5f);
+				}
+				// (rows above or below what's shown: an edge says so, more-up / more-down)
+				const bool up = m_scroll_top > 0.5f, down = m_scroll_top + box->GetClientHeight() < box->GetScrollHeight() - 0.5f;
+				box->SetClass("more-up", up);
+				box->SetClass("more-down", down);
+				if (Rml::Element *around = box->GetParentNode()) { around->SetClass("more-up", up); around->SetClass("more-down", down); }   // (its "more" marks there)
+			}
+		}
+		place_note(true);   // (the page made again: its note in its place)
 		return;
 	}
 	std::string crumb;
@@ -617,6 +889,7 @@ void game_menu::build()
 	m_pointer_moved = false;
 	scroll_to_selected();
 	show_help();
+	place_note();
 }
 
 // Every page fits whole (menu.rcss: menutest fails one that doesn't); were one longer, it would scroll inside #rows,
@@ -685,7 +958,8 @@ void game_menu::select(int i)
 	if (auto *old = d->GetElementById("r" + std::to_string(m_sel))) old->SetClass("selected", false);
 	m_sel = i;
 	if (auto *e = d->GetElementById("r" + std::to_string(m_sel))) e->SetClass("selected", true);
-	if (on_screen()) return;
+	if (on_screen()) { if (p.by_select) m_redraw_soon = true; return; }   // (made again at the next picture: never inside the
+	                                                                       // event that moved it, its element still in use)
 	scroll_to_selected();
 	show_help();
 }
@@ -885,15 +1159,30 @@ bool game_menu::handle_event(const SDL_Event &e)
 	case SDL_EVENT_MOUSE_MOTION: {
 		m_pointer_moved = true;
 		const float d = SDL_GetWindowPixelDensity(m->win);
-		m->ctx->ProcessMouseMove(int(e.motion.x * d), int(e.motion.y * d), 0);
+		m_mouse_x = int(e.motion.x * d);
+		m_mouse_y = int(e.motion.y * d);
+		m_mouse_seen = true;
+		m->ctx->ProcessMouseMove(m_mouse_x, m_mouse_y, 0);
 		return true;
 	}
 	case SDL_EVENT_MOUSE_BUTTON_DOWN:
-		if (e.button.button == SDL_BUTTON_LEFT) m->ctx->ProcessMouseButtonDown(0, 0);
+		if (e.button.button == SDL_BUTTON_LEFT) {
+			const float d = SDL_GetWindowPixelDensity(m->win);   // (where it's pressed, moved there or not)
+			m_mouse_x = int(e.button.x * d);
+			m_mouse_y = int(e.button.y * d);
+			m_mouse_seen = true;
+			m->ctx->ProcessMouseMove(m_mouse_x, m_mouse_y, 0);
+			m->ctx->ProcessMouseButtonDown(0, 0);
+			m_mouse_down = true;
+		}
 		else if (e.button.button == SDL_BUTTON_RIGHT) pop();
 		return true;
 	case SDL_EVENT_MOUSE_BUTTON_UP:
-		if (e.button.button == SDL_BUTTON_LEFT) m->ctx->ProcessMouseButtonUp(0, 0);
+		if (e.button.button == SDL_BUTTON_LEFT) {
+			m_mouse_down = false;
+			m->ctx->ProcessMouseButtonUp(0, 0);
+			if (m_build_pending && !m_stack.empty() && m_open) build();   // (held back while it was down)
+		}
 		return true;
 	case SDL_EVENT_MOUSE_WHEEL:
 		if (e.wheel.y) move(e.wheel.y > 0 ? -1 : +1);
@@ -905,13 +1194,20 @@ bool game_menu::handle_event(const SDL_Event &e)
 
 void game_menu::render(bool fps)
 {
+	if (m_redraw_at && SDL_GetTicks() >= m_redraw_at) { m_redraw_at = 0; m_redraw_soon = true; }
+	if (std::exchange(m_redraw_soon, false) && m_open && !m_stack.empty()) build();
 	if (!m->ctx) return;   // (no menu: its files weren't found)
-	if (m_toast_wait > 0 && !m_open) { m_toast_until = SDL_GetTicks() + uint64_t(m_toast_wait * 1000); m_toast_wait = 0; }
-	if (m_toast_until && SDL_GetTicks() >= m_toast_until) toast("");
 	if (m_vs_until && SDL_GetTicks() >= m_vs_until) {
 		m_vs_until = 0;
 		if (Rml::Element *e = m->overlay ? m->overlay->GetElementById("vs") : nullptr) e->SetProperty("visibility", "hidden");
 	}
+	// (the note's time: counted while it can be seen, over the game or in a page's own place for it; held back while
+	// the versus screen or a notice's card is up: place_note)
+	const bool held = m_vs_until || m_notice != "\n\n";
+	if (held && m_toast_until) { const uint64_t now = SDL_GetTicks(); m_toast_wait = m_toast_until > now ? double(m_toast_until - now) / 1000.0 : 0.01; m_toast_until = 0; }
+	if (m_toast_wait > 0 && (!m_open || page_owns_note()) && !held) { m_toast_until = SDL_GetTicks() + uint64_t(m_toast_wait * 1000); m_toast_wait = 0; }
+	if (m_toast_until && SDL_GetTicks() >= m_toast_until) toast("");
+	place_note();
 	if (!m_open && (m_fps.empty() || !fps) && m_net.empty() && !m_toast_until && m_notice == "\n\n" && !m_vs_until && m_banner == "\n\n") return;   // (nothing over the game)
 	if (Rml::Element *e = m->overlay ? m->overlay->GetElementById("fps") : nullptr)
 		e->SetProperty("visibility", fps && !m_open && !m_fps.empty() ? "visible" : "hidden");
@@ -924,12 +1220,18 @@ void game_menu::render(bool fps)
 	SDL_GetCurrentRenderOutputSize(m->ren, &w, &h);
 	m->ctx->SetDimensions(Rml::Vector2i(w, h));
 	m->ctx->SetDensityIndependentPixelRatio(dp_of(w, h));
+	if (m_open && !m_stack.empty() && m_stack.back().by_height && on_screen() && std::lround(height_dp()) != m_built_h) build();   // (a taller or shorter window: its page for it)
 	m->ctx->Update();
-	if (m_vs_until) draw_versus(w, h);
+	// (the versus screen under the menu, never over it: an open page (a room's, the lobby's) hides it, names and all, the
+	// overlay's names being over the page's otherwise; it's back if it's still on when the menu closes)
+	if (Rml::Element *e = m->overlay && m_vs_until ? m->overlay->GetElementById("vs") : nullptr) {
+		if (m_vs_under != m_open) { m_vs_under = m_open; e->SetProperty("visibility", m_open ? "hidden" : "visible"); }
+	}
+	if (m_vs_until && !m_open) draw_versus(w, h);
 	m->gfx->BeginOverlay();
 	m->ctx->Render();
 	m->gfx->EndFrame();
-	if (m_notice != "\n\n") draw_spinner();
+	if (m_notice != "\n\n" && !page_owns_note()) draw_spinner();
 	SDL_SetRenderLogicalPresentation(m->ren, lw, lh, mode);
 }
 

@@ -312,15 +312,32 @@ div { display: block; }
 .bsbt { position: absolute; right: 44dp; width: 6dp; border-radius: 3dp; background-color: #8f9ac8; }
 .bproblem { position: absolute; left: 0; right: 0; bottom: 100dp; text-align: center; font-size: 22dp; color: #ff7a6b; }
 
-/* Create room: a form, a row a choice */
-.form { width: 820dp; margin-top: 24dp; }
-.fr { display: flex; align-items: center; height: 56dp; padding: 0 22dp; border-bottom: 2dp #2a3466; font-size: 25dp; }
-.fr.selected { border-radius: 10dp; border: 3dp #ffffff; }
-.fl { width: 250dp; color: #8f9ac8; }
-.fv { color: #ffffff; }
-.fs { color: #8f9ac8; font-size: 20dp; }
+/* Create room (layout B1): one column, the room, its rules (at most 6 rows, a list that scrolls in its box past them,
+   "more" above and below while rows are out of it), a strip with the selected row's help that never moves; the keys at
+   the bottom left and CREATE at the right, under the column */
+.crtitle { position: absolute; left: 0; right: 0; top: 22dp; font-size: 50dp; line-height: 54dp; }
+.crcol { position: absolute; top: 84dp; left: 50%; width: 880dp; margin-left: -440dp; display: flex; flex-direction: column; }
+.crow { flex: none; display: flex; align-items: center; box-sizing: border-box; height: 44dp; padding: 0 16dp; border-bottom: 1dp #2a3466; font-size: 24dp; }   /* (44dp, borders in: CREATE_ROW_DP) */
+.crow.selected { border-radius: 10dp; border: 1dp #ffffff; }
+.cl { flex: 1; color: #9aa6d8; white-space: nowrap; overflow: hidden; }
+.cv { flex: none; padding-left: 16dp; color: #ffffff; font-weight: 600; white-space: nowrap; }
+.crow.selected .cl, .crow.selected .cv { color: #0b1026; font-weight: 700; }
 .fbox { padding: 0 10dp; border: 2dp #3a4682; border-radius: 6dp; }
-.fr.selected .fl, .fr.selected .fv, .fr.selected .fs { color: #0b1026; }
+.crow.selected .fbox { border-color: #0b1026; }
+.crow.last { border-bottom: 2dp #3a4682; }   /* (2dp, a little lighter than the rows' lines) */   /* (Listed in Rooms, or Name: the room's rows apart from its rules) */
+.crbox { flex: none; display: flex; flex-direction: column; margin-top: 10dp; }   /* (a gap under the room's rows) */
+.crlist { flex: none; overflow: hidden; }
+.crlist .cut { visibility: hidden; }   /* (a row only partly in view: not drawn) */
+.crmore { flex: none; display: flex; justify-content: center; align-items: center; gap: 10dp; height: 34dp; margin: 4dp 0; border-radius: 8dp; font-size: 20dp; font-weight: 700; letter-spacing: 1dp; color: #f2d14b; }
+.crmore.on { background-color: #121a3d; }   /* (rows out of view: how many; none, the bar's place kept, empty) */
+.chev { width: 0; height: 0; border-left: 6dp #f2d14b00; border-right: 6dp #f2d14b00; }   /* (a triangle of borders: the fonts have no arrows) */
+.crmore.up .chev { border-bottom: 8dp #f2d14b; }
+.crmore.down .chev { border-top: 8dp #f2d14b; }
+.crstrip { flex: none; display: flex; align-items: center; box-sizing: border-box; height: 60dp; margin-top: 10dp; padding: 0 16dp; border-radius: 10dp; background-color: #121a3d; font-size: 20dp; line-height: 24dp; font-weight: 500; color: #d8ddf5; overflow: hidden; }
+.crbar { position: absolute; bottom: 24dp; left: 50%; width: 880dp; margin-left: -440dp; height: 68dp; }
+.crfoot { position: absolute; left: 0; right: auto; bottom: 0; top: 0; justify-content: flex-start; }
+.crgo { position: absolute; right: 0; top: 0; }
+.crproblem { position: absolute; left: 0; right: 0; bottom: 96dp; text-align: center; }
 .roomname { margin-top: 40dp; font-size: 64dp; line-height: 72dp; font-weight: 700; font-style: italic; color: #ffffff; border-bottom: 3dp #f2d14b; min-width: 300dp; text-align: center; }
 .roomname .caret { display: inline-block; width: 4dp; height: 56dp; margin-left: 6dp; background-color: #f2d14b; }
 
@@ -333,3 +350,56 @@ div { display: block; }
 .pq { font-size: 23dp; color: #d8ddf5; }
 .flag.s.hb { margin: 0 8dp 0 8dp; }
 .note.quiet { margin-top: 20dp; font-size: 19dp; line-height: 24dp; }   /* (a line beside the point: Quick match can be watched) */
+
+/* A Rooms 2 room's page, two columns (1168dp at most across, all the space over the hints: 602dp tall at 720dp, more
+   in a taller window): at the left the room's name and code, this player's status chip, the table (its two one over
+   the other, the streak beside its holder's name) and the buttons one under another; at the right the line from top to
+   bottom, a row each (as many as the page's height holds: online_room.cpp's room2_line_fit, from .r2room's top and
+   bottom and .r2row's height), its help or a note under it (#pagehelp, #pagenote) */
+.r2room { position: absolute; left: 56dp; right: 56dp; top: 30dp; bottom: 88dp; }
+.r2cols { display: flex; gap: 36dp; height: 100%; max-width: 1168dp; width: 100%; margin: 0 auto; }
+.r2left { width: 450dp; flex: none; }
+.r2right { position: relative; flex: 1; }
+.r2title.long { font-size: 38dp; }
+.r2title { font-size: 46dp; line-height: 52dp; font-weight: 700; font-style: italic; color: #f2d14b; white-space: nowrap; }
+.r2code { font-size: 22dp; line-height: 28dp; font-weight: 500; color: #8f9ac8; }
+.r2status { margin-top: 24dp; font-size: 26dp; color: #ffffff; }
+.r2chip { margin: 10dp 0 0 0; padding: 4dp 16dp; border-radius: 8dp; font-size: 22dp; line-height: 28dp; font-weight: 700; font-style: italic; color: #0b1026; background-color: #f2d14b; display: inline-block; }
+.r2chip.ready { background-color: #8fd18f; }
+.r2chip.away, .r2chip.watch { background-color: #9aa6d8; }
+.r2chip.turn { background-color: #f2a33b; }
+.r2card { margin-top: 14dp; padding: 10dp 20dp 12dp 20dp; border-radius: 14dp; border: 2dp #2a3466; background-color: #141b3d; }
+.r2card .ph { margin: 2dp 0 4dp 0; }
+.r2seat { display: flex; align-items: center; height: 38dp; }
+.r2sn { flex: 0 1 auto; font-size: 30dp; line-height: 38dp; font-weight: 700; font-style: italic; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.r2st { flex: none; margin: 5dp 0 0 14dp; font-size: 19dp; line-height: 22dp; font-weight: 700; font-style: italic; color: #f2d14b; white-space: nowrap; }   /* (beside the name, short: 3 WINS) */
+.r2vs { font-size: 17dp; line-height: 18dp; font-weight: 700; font-style: italic; color: #f2d14b; margin-left: 2dp; }
+.r2wait { margin-top: 4dp; font-size: 20dp; line-height: 26dp; color: #8f9ac8; }
+.flag.r2f { width: 32dp; height: 24dp; margin: 0 12dp 0 0; flex: none; }
+.r2btns { margin-top: 14dp; display: flex; flex-direction: column; gap: 8dp; }
+.r2btns .btn { box-sizing: border-box; width: 450dp; height: 48dp; line-height: 42dp; font-size: 25dp; }
+.r2lh { display: flex; align-items: baseline; gap: 14dp; height: 34dp; padding: 0 10dp; font-size: 19dp; letter-spacing: 2dp; color: #8f9ac8; border-bottom: 2dp #2a3466; }
+.r2lh .r2lc { color: #d8ddf5; letter-spacing: 1dp; }
+.r2list { margin-top: 6dp; }
+.r2row { display: flex; align-items: center; box-sizing: border-box; height: 28dp; padding: 0 10dp; border-radius: 6dp; font-size: 21dp; line-height: 26dp; color: #d8ddf5; }
+.r2row .r2n { flex: none; width: 30dp; margin-right: 12dp; text-align: right; color: #8f9ac8; }
+.r2row .flag.r2f { width: 26dp; height: 19dp; margin: 0 10dp 0 0; }
+.r2row .r2nm { flex: 1; white-space: nowrap; }
+.r2t { flex: none; margin-left: 8dp; padding: 0 7dp; height: 19dp; line-height: 19dp; border-radius: 4dp; font-size: 14dp; font-weight: 700; letter-spacing: 1dp; color: #8fd18f; }
+.r2t.away { color: #6b76a8; }
+.r2t.next { color: #0b1026; background-color: #f2d14b; }
+.r2t.you { color: #0b1026; background-color: #ffffff; }
+.r2row.away { color: #6b76a8; }
+.r2row.away .r2n { color: #4a5488; }
+.r2row.away .flag { opacity: 0.45; }
+.r2row.me { border: 2dp #f2d14b; background-color: #2b2a1e; color: #f2d14b; font-weight: 700; }
+.r2row.me .r2n { color: #f2d14b; }
+.r2row.r2more, .r2row.r2empty { display: block; line-height: 28dp; padding-left: 52dp; font-style: italic; color: #8f9ac8; }
+.r2row.r2empty { padding-left: 10dp; font-style: normal; }
+.r2row .r2nf { flex: none; width: 28dp; height: 19dp; margin: 0 10dp 0 0; }   /* (no flag: its place kept, the names in line) */
+.r2watch { margin-top: 6dp; padding: 0 10dp; height: 26dp; font-size: 20dp; line-height: 26dp; color: #8f9ac8; border-top: 2dp #2a3466; padding-top: 4dp; }
+.r2foot { position: absolute; left: 0; right: 0; bottom: 0; }
+.r2help { padding: 0 10dp; font-size: 19dp; line-height: 24dp; font-weight: 500; color: #8f9ac8; }
+.r2help.good { color: #8fe08a; }
+.r2note span { display: block; padding: 6dp 14dp; border-radius: 8dp; font-size: 20dp; line-height: 25dp; font-weight: 700; font-style: italic; color: #0b1430; decorator: horizontal-gradient(#ffd23f #ff8f1f); }
+.r2note.notice span { decorator: none; background-color: #141b3d; border: 2dp #2a3466; font-style: normal; font-weight: 600; color: #d8ddf5; }   /* (a notice's words: Starting the match, catching up) */

@@ -16,6 +16,7 @@
 #include "../net/json.h"
 #include "../net/watch.h"
 #include "../net/http.h"
+#include "online_room.h"
 #include <mutex>
 #include <algorithm>
 #include <atomic>
@@ -47,6 +48,12 @@ struct OnlineSettings
 	int room_who = 0;
 	int rooms_show = 0;           // the rooms list's filter, kept: 0 all, 1 open, 2 playing
 	bool quick_listed = true;     // Show my Quick Match games in Rooms (listed only if both players have it on)
+	// A Rooms 2 room's rules, the creator's (Room settings; the lobby keeps them with the room): the winner may change side
+	// when a newcomer's seated, Dural on the select, random or custom fighters, players in the room at most (0 no limit), the
+	// challenger's stage select. The last ones set, for the next room made
+	bool rule_side = false, rule_dural = false, rule_custom = false, rule_stage = true, rule_random = false;   // (rule_random: random fighters in the room, the lobby's terms)
+	int rule_max = 0;
+	bool rule_change = false;   // (the winner may change character: off, the winner's game keeps the fighter they won with)
 };
 
 class Online
@@ -55,7 +62,9 @@ public:
 	enum class Phase { off, hosting, joining, playing, watching };   // (watching: another match, a few seconds behind; frames through step as a match's)
 	// Where a room code's match has got to (none: by address)
 	enum class Step { none, getting_ready, opening, waiting, finding, searching, connecting };   // (searching: a random opponent)
-	struct Notice { enum Kind { joined, ended, refused, tip, watching } kind; tr::line text; };   // (tip: a toast, nothing more; watching: a watched match's first picture)
+	// (tip: a toast, nothing more; watching: a watched match's first picture; called: a room's line has this player next,
+	// their ready check on: the match found chime and the window flashed, nothing shown)
+	struct Notice { enum Kind { joined, ended, refused, tip, watching, called, left_room, watch_failed } kind; tr::line text; };   // (left_room: a Rooms 2 room let this player go, or closed: said over whatever's on)
 	// The match that ended last: what ended it, who and how long, for the Online page to show after it (and offer
 	// the same again)
 	struct LastMatch
@@ -75,12 +84,21 @@ public:
 		std::string watch;            // (its watch code: watched again)
 	};
 	// What was tried last (for Try again): hosting or joining, with a code or by address
-	enum class Try { none, host_room, join_room, host, join, random, watch };
+	enum class Try { none, host_room, join_room, host, join, random, watch, room2_create, room2_enter };   // (room2_*: a Rooms 2 room's, made or entered)
 
-	explicit Online(model2a &board) : adapter(board), board(board) {}
+	explicit Online(model2a &board) : adapter(board), board(board) 
+	{
+		// (a match's frames run for good: the other player's inputs come so far; a watched match's, all of them)
+		adapter.known = [this] {
+			if (ph != Phase::playing || !session || session->state() != vfnet::Session::State::running) return UINT32_MAX;
+			return uint32_t(session->inputs(1 - session->local_player()).size());
+		};
+	}
 	~Online();
 	vf2net::Adapter adapter;      // (its run, settle and program_changed set by main)
 	vfnet::Identity identity;     // the game, build and ROM hash (main's); the name from the settings
+	std::string release;          // this build's own version (the release's tag, a beta's v1.9.0-beta1): told the lobby with a Rooms 2 room it
+	                              // creates, so an older build given that room's code is told which version it needs (main's)
 	// What this side tells the lobby besides its own version (vf2_netplay.h's MIX_TAG): the pool, and the flags of an
 	// older version's it can play that version's way; a match plays the lobby's terms (use_terms), by address its own
 	std::string pool;
@@ -102,7 +120,7 @@ public:
 	// By address
 	bool host(const OnlineSettings &s, tr::line &error);
 	bool join(const OnlineSettings &s, tr::line &error);
-	void stop();                  // stop waiting, or leave the match (the other side is told)
+	void stop();                  // stop waiting, or leave the match (the other side is told); a Rooms 2 room left too
 	void poll(double now_ms);
 	// One frame in a match with this player's input; false if it couldn't run yet (the picture stays)
 	bool step(uint16_t input);
@@ -144,6 +162,8 @@ public:
 	const LastMatch &last_match() const { return last; }
 	// Why the last try didn't get going ("" if it did, or none yet): shown on the page it was made from
 	std::string join_failure() const { return failure.str(); }
+	int select_ends() const { return sel_ends; }   // (tests: a room seat's selects over so far, <game>_ROOM2_SELECT_SHOT's)
+	uint32_t room_serial() const { return room_turns; }   // (one more each time a room's left, made or entered: COPY CODE's "Copied" its room's only)
 	const tr::line &join_failure_line() const { return failure; }
 	Step failed_at() const { return fail_step; }   // (how far the failed try got)
 	Try last_try() const { return tried; }
@@ -180,6 +200,40 @@ public:
 	void tell_failure(const tr::line &why) { failure = why; fail_step = Step::none; notices.push_back({ Notice::refused, why }); }
 	const std::string &local_address() const { return lan; }
 
+	// ---- Rooms 2 (online_room.h): a room the lobby owns, winner stays on, its line seen, a ready check ----
+	// Create room: a Rooms 2 room (a lobby without them, an older one or one with them off: a /v1 room, host_room).
+	// Enter code: into the room's line (a /v1 room's code: as enter_code). False, and why, if it couldn't start
+	bool room2_create(const OnlineSettings &s, tr::line &error);
+	bool room2_enter(const OnlineSettings &s, const std::string &code, tr::line &error, bool next = false);   // (next: Play next, a room as before's code joined in its line)
+	bool in_room2() const { return r2 != nullptr; }   // (a member, or becoming one: whatever it's doing, watching, in line, playing)
+	const RoomMember *room2() const { return r2.get(); }
+	bool room2_member() const { return r2 && !r2->mid.empty() && r2->have_state; }
+	// Leave room (the lobby told; a match on, forfeited); keep_watching: Leave line, the room's matches still watched as anyone's
+	void room2_leave(bool keep_watching);
+	void room2_watch(bool on);   // (in the line: its match watched, or not)
+	void room2_line(bool join);  // (Leave line: no place in it, still in the room watching; Join the line: at its back)
+	// Start pressed (main.cpp's, keyboard or pad, whatever's on): the ready check on, ready said. True if it was taken
+	bool room2_ready();
+	void room2_set_ready(bool on, const std::string &extra = "");   // (READY: on, played in turn; off: AWAY, kept in the line and passed over; extra: the message's more, a play-on's loser out)
+	int room2_ready_left() const;   // (the ready check on this player: its seconds left; -1 none)
+	// A moment's word over the game: 1 you lost (name: who's next), 2 a new challenger (name: theirs), 3 you're next,
+	// 4 you won and stay on, 5 the other left: a forfeit (name: theirs); 0 none
+	int room2_banner(std::string &name) const;
+	void room2_next_on();   // (the room's next match on screen, its versus screen: the loser's YOU LOST taken down, said already)
+	int room2_streak(int p) const;  // (player p's run of wins at the room's table, the HUD's; 0 none)
+	int room2_version() const { return r2 ? r2->version * 4 + (watching() ? 2 : 0) + 1 : 0; }   // (the room's page made again when it changes)
+	bool room2_settings(const std::string &name, bool listed, int ready_ms, tr::line &error);   // (the creator's)
+	void room2_rules(const OnlineSettings &s);   // (the creator's: the room's rules as s has them, to the lobby)
+	void room2_close();   // (the creator's: the room closed for everyone)
+	void set_room2_file(const std::string &path) { r2_file = path; }   // (the data folder's room2.txt: a rejoin after a crash)
+	void set_room2_test(const std::string &state_json, const std::string &code = "KXQ4M7");   // (menutest: a member in a made-up state)
+	bool room2_test_state(const std::string &state_json, double known_at);   // (menutest: a state as the lobby's, in order or not: true if applied)
+	std::string room2_test_ready;   // (tests, the game's ROOM2_READY hook: "now" Start 1 s into getting ready, "esc" Esc then (AWAY), "away" AWAY once in)
+	const std::string &room2_tried_code() const { return r2_tried; }   // (a Rooms 2 room entered that didn't get going: its code, Try again's)
+	// (the room's link gathered again this long after it last was, between seats: the relay's login lasts the lobby's TURN
+	// TTL, 6 h; tests set it short by the game's ROOM2_REGATHER_S hook)
+	double room2_regather_ms = 5 * 3600e3;
+
 	// ---- watching (src/net/watch.h): a match's watchers, and watching one ----
 	// Watch a match by its room's code (the browser's, Enter code's or a link's): the game starts from the match's start
 	// a moment behind the players and runs their inputs; nothing goes to them
@@ -189,9 +243,14 @@ public:
 	bool watching() const { return ph == Phase::watching; }
 	bool watching_quick() const { return watching() && watch_quick; }   // (a Quick match's: no room to play next in)
 	bool watch_showing() const { return watching() && watch_shown; }   // (its picture up: caught up)
+	bool watch_has_match() const { return watching() && spec != nullptr; }
+	bool watch_still(double ms) const { return watching() && watch_shown && spec && now - watch_frame_at > ms; }   // (6b: its picture shown, no new frame this long)   // (a match being caught up with, or shown: not still looking for one)
 	std::string watch_status() const;   // (watching: how it's going, in words)
 	bool watch_between() const { return watching() && watch_ended(); }   // (the match watched is over: waiting for their next one)
 	int watch_progress() const;         // (catching up: 0-100)
+	uint64_t watch_match_id() const { return watching() ? watch_match : 0; }   // (12: the match the watch is on: a new one's catch-up from its own start)
+	bool watch_catching() const;
+	uint32_t watch_behind() const;     // (12: the frames the lobby has past the one the watch is at)        // (6h: catching up for real, the match's frames to run counted: a percentage that means something)
 	int watch_step() const;             // (0 finding the match, 1 its start, 2 catching up, 3 watching)
 	// (a watched match being caught up, unseen: none of it heard, the sound board fed what it's sent but kept from playing
 	// on to the real clock till the picture's up, so nothing's heard sped up or out of time)
@@ -203,6 +262,7 @@ public:
 	// How many watch: this match's (the host told by the lobby with each upload, the guest asking now and then), or
 	// the watched one's; -1 a match nobody can watch
 	int watchers() const;
+	bool watching_room2(const std::string &code) const;   // (the rooms list has that code as a Rooms 2 room's: Play next enters it)
 	std::string watch_code() const;     // "KXQ-4M7": the room's code this match is watched by, or the watched one's ("" none)
 	const std::string &rooms_you() const { return rooms_region; }   // (the lobby's continent for this player: "near me")
 	// The rooms list (the lobby's /v1/online: listed rooms, open or playing), this game's; asked again every 15 s while
@@ -213,6 +273,8 @@ public:
 		bool quick = false;   // (a Quick match: its two players, to watch only: no code, no room name)
 		std::string room, code, watch, name[2], country[2], region;   // (room: its name; code: to join, watch: to watch)
 		int wins[2] = {}, round = 0, watchers = 0, since = 0, queue = 0;
+		bool v2 = false;   // (a Rooms 2 room: its table's two in name[], its line's length in queue, its streak)
+		int streak = 0;
 	};
 	const std::vector<RoomRow> &rooms_list(const OnlineSettings &s, bool again = false);
 	// A listed room's name as the lobby lists it (its own, or "<HOST>'S ROOM" if the lobby's word filter wouldn't show it)
@@ -231,6 +293,7 @@ private:
 	vfnet::Link &lagged(vfnet::Link &l);
 	std::unique_ptr<vfnet::RoomLink> room;
 	std::unique_ptr<vfnet::LagLink> lag;   // (tests' worse network: VF3_NET_LAG (the shared library reads VF3_NET_LAG))
+	std::unique_ptr<vfnet::Link> drop;     // (tests, VF2_TEST_NET_DROP: the connection gone a while, both games still up)
 	std::unique_ptr<vfnet::Session> session;
 	Phase ph = Phase::off;
 	Step st = Step::none;
@@ -263,6 +326,9 @@ private:
 	size_t out_from[2] = { SIZE_MAX, SIZE_MAX };
 	mutable size_t out_held_at[2] = {};   // (and the frame the held reading had them out: the log's)
 	uint8_t in_before = 0;
+	// (who was in, as the held reading has it, when the match was last decided (from both in to one or none): its winner's
+	// side, 0 a draw; 3 none decided this session. rematch_coming's: only the one out then coming back is a rematch)
+	uint8_t decided_in = 3, held_before = 0;
 	uint32_t select_off_from = UINT32_MAX;   // (the frame the select's byte went off: lockstep kept SELECT_LINGER frames past it)
 	int select_was = -1;   // (the select's byte last seen: its changes in the log)
 	static constexpr uint32_t SELECT_LINGER = 120;
@@ -278,11 +344,13 @@ private:
 	std::string ticket, country_me, country_peer;
 	int players = 0;
 	uint64_t logged_rb = 0, logged_resim = 0, logged_stalls = 0, logged_waits = 0, logged_steps = 0;
+	vf2net::Adapter::SoundStats logged_sound;   // (the sound under rollback's, as last logged)
 	double logged_save = 0, logged_run = 0, logged_resim_ms = 0, logged_hash = 0;
 	std::deque<Notice> notices;
 	vfnet::Config config(const OnlineSettings &s) const;
 	bool open_host(tr::line &error);
 	OnlineSettings started_with;
+	uint32_t room_turns = 0;   // (room_serial)
 	vfnet::Link &the_link() { return room ? static_cast<vfnet::Link &>(*room) : static_cast<vfnet::Link &>(*link); }
 
 	// ---- a room code's match ----
@@ -388,6 +456,14 @@ private:
 	void watch_over(const tr::line &why);
 	// (the match watched done with: over, or gone at the lobby (a newer one in its place, or none) and what came of it run)
 	bool watch_ended() const;
+	uint32_t watch_frame_was = 0;       // (hotfix 4: a room watcher's frame shown, and when it last moved)
+	double watch_frame_at = 0;
+	uint32_t watch_catch_frame = 0;     // (release: a room's watch's frame caught up, and when it last moved: none for WATCH_GIVE_UP_MS, let go)
+	double watch_catch_at = 0;
+	static constexpr double WATCH_GIVE_UP_MS = 30000;
+	double catch_t0 = 0;                // (hotfix 5: a catch-up's start, its first frame, the passes the sound held it)
+	uint32_t catch_from = 0;
+	int catch_sound_held = 0;
 	bool watch_gone = false;            // (the lobby answered "no_match" for it: it has no more of it)
 	uint32_t watch_got = 0;             // (frames had of it, and when that last grew: none for a while, a newer match on, done)
 	double watch_got_at = 0, spec_at = 0;   // (spec_at: when it was begun: its start and first frames given two minutes)
@@ -414,9 +490,114 @@ private:
 	void peek_poll();
 	std::string rooms_region;
 	int queue_at = 0, queue_len = 0;
+	// Rooms 2 (online_room.cpp)
+	std::unique_ptr<RoomMember> r2;
+	std::string r2_file;
+	std::shared_ptr<Job> r2_gather;
+	std::shared_ptr<Fetch> r2_join;   // (create or enter)
+	double r2_join_sent = 0, r2_rejoin_sent = 0;
+	struct R2Ask { std::string op; std::shared_ptr<Fetch> f; double sent = 0; std::string body = {}; int tries = 0, seq = 0; };
+	std::vector<R2Ask> r2_asks;       // (each op POSTed, its answer: a state; sent: when, the state's age)
+	OwnerAsks r2_owner;               // (the creator's settings and rules: the newest of each kind, sent again on a failure)
+	void room2_owner_send(const std::string &op, const std::string &body, int tries = 1);
+	std::string r2_tried;             // (the code a Rooms 2 enter was tried with: Try again's)
+	std::unique_ptr<vfnet::RoomLink> r2_fresh;   // (the link gathered again, at a seat's boundary: the lobby told its addresses, then it's the room's)
+	std::shared_ptr<Fetch> r2_rejoin;            // (that telling: enter again with this membership's id and key)
+	bool r2_fresh_told = false;                  // (the lobby has its addresses: the room's link from the next seat)
+	void room2_regather();
+	void room2_ops();                            // (the ops not seen taken: sent again, or given up)
+	void room2_refused(const std::string &op, const std::string &error);   // (the lobby's no to an op: busy later, else not again)
+	bool room2_apply(const vfnet::json::Value &st, double known_at);   // (a state, if it isn't older than the last: true if applied)
+	bool room2_begin(const OnlineSettings &s, const std::string &code, bool create, tr::line &error);
+	void room2_poll();
+	void room2_joined(const vfnet::http::Reply &r);
+	void room2_state(const vfnet::json::Value &st);
+	void room2_react();
+	void room2_send(const std::string &op, const std::string &extra = "", bool keep = false, int n = -1);   // (keep: sent again till it's seen taken)
+	void room2_seat();
+	void room2_unseat(bool lost);
+	void room2_session_ended(const vfnet::Session::Event &e);
+	void room2_decided();
+	void room2_shown();   // (the streak over the match on screen)
+	void room2_end(const std::string &why);   // (the lobby let this member go, or the room closed: why's said)
+	void room2_keep();                         // (its code, id and key to room2.txt)
+	std::string room2_body(const std::string &extra = "") const;
+	bool room2_in_seat() const { return r2 && r2->in_seat; }
+	bool room2_unsure(double ms);   // (no room socket, the lobby's last word older than ms: true, and a poll asked at once)
+	bool room2_moving_on() const;
+	bool room2_win_sequence() const;
+	bool room2_wait_holder();
+	mutable double r2_local_out_at = 0;   // (the loser out on this game's own frames, the arcade's ending: room2_win_sequence)   // (decided, the arcade's KO, replay and win poses still on: the seat's changes wait)   // (this seat's decided match: the lobby calling the next in line, or about to: the rematch held)
+	bool rematch_coming() const;    // (a decided match's out player back in, or their Start pressed since: a rematch on its way)
+	void room2_next_cell(game_menu::net_cells &c) const;   // (the footer's: who plays next in the room)
+	void stop_activity(bool said = false, uint8_t quit_reason = 0);   // (stop as it was: whatever's on, a room's membership kept)
+	void watch_begin(const std::string &w);   // (watching w from here: what's on stopped first, a room's membership kept)
 	bool persist = false;               // (the room's own: kept through its match, opened again after it)
 	double hold_at = 0;
+	uint32_t r2_game_seen = UINT32_MAX;   // (the log's: who's in the game and the rounds, as last said)
+	int r2_late_wait = 0, r2_late_give = 0;   // (a Start held while unsure of the lobby's word: frames it's waited, then frames still to give)
+	uint32_t r2_auto_tap = 0;   // (a seat's first match: this player's Start pressed by their game, its frames)
+	bool r2_lost = false;   // (this player beaten in the seat's match on now: from its deciding KO till a new one's on)
+	int r2_to_win = 0;   // (the seat's match's rounds to win: the host's setting, read at its start; 0 not known)
+	// (the score's held reading from frames run for good only (both players' inputs in): each frame's bytes kept by the
+	// adapter as it ran it (again after a rollback: the last run's), fed in order up to the session's confirmed frames;
+	// a Rooms 2 match is decided by it, both games alike)
+	struct ConfBytes { uint32_t f = UINT32_MAX; uint8_t r[3] = {}; };
+	std::vector<ConfBytes> conf_ring = std::vector<ConfBytes>(1024);
+	vf2net::Score score_conf;
+	uint32_t conf_fed = 0;
+	bool both_in_conf = false;
+	int conf_winner = -1;        // (by the rounds, frames run for good: the match on now decided, 1 player 1, 2 player 2, 0 a draw; -1 not)
+	bool conf_armed = false;     // (a match on: both in at 0-0, run for good)
+	bool conf_tie = false;       // (both at the rounds to win on one frame: the deciding round to come, R-49)
+	int r2_alone = 0;   // (frames one player's been alone in the game before both have been in: the log's check)
+	// (Winner may change character off: the winner keeps the fighter they won with) where this player's cursor was on the
+	// character select and whether Start was held at their last button press there (the outfit): sel_now as the select goes,
+	// sel_last once it's over, sel_keep (with their side) once they win a match. At their next seat's select as the one who
+	// stays, their game steers the cursor there and confirms it, their own input left out till the select's over
+	struct SelPick { int row = -1, col = -1; uint16_t press = 0; int fighter = -1; };   // (press: the word they picked with, the stick's moves left out: its button and the outfit's own (Start held, Up, the button))
+	SelPick sel_now, sel_last, sel_keep;
+	size_t sel_end_at = 0;   // (the frame the last select ended: its fighter read from then, sel_end_wait)
+	bool sel_end_wait = false, sel_end_playing = false, sel_end_recording = false;
+	int sel_phase = 0;          // (this seat's session: 0 no select yet, 1 at one, 2 after it)
+	bool sel_recording = false, sel_playing = false, sel_won_last = false;
+	size_t sel_base = 0;        // (the select's first frame: the session's frame count then)
+	int sel_keep_side = -1;
+	int sel_ends = 0;
+	uint16_t sel_was = 0;       // (this player's input the frame before: a button's press)
+	bool sel_joined(int p) const;   // (player p at the select or in the game: a seat's Start pressed for them no more)
+	bool sel_cursor(int p, int &row, int &col) const;
+	int sel_fighter(int p) const;   // (player p's fighter as the game has it picked, its outfit in it where the game keeps it so; -1 not known)   // (player p's cursor on the character select, the game's RAM; false: not on it)
 };
+
+// (a request to the lobby, on a thread of its own: online.cpp's and online_room.cpp's)
+struct Online::Job
+{
+	std::atomic<bool> done{ false };
+	vfnet::http::Reply reply;
+	std::string stun, turn, user, password;   // (getting ready's: the servers' addresses, the relay's login)
+	std::string country;                       // (and this side's, as the lobby has it)
+};
+struct Online::Fetch
+{
+	std::atomic<bool> done{ false };
+	vfnet::http::Reply reply;
+};
+
+// A Rooms 2 table's run of wins in words: "1 WIN", "3 WINS IN A ROW" (none: ""); short, beside its holder's name on
+// the room page's table: "1 WIN", "3 WINS"
+std::string room2_streak_text(int n);
+std::string room2_wins_text(int n);
+// The room page's line: rows of it at most, as many as the page's height holds (15 at 720 dp, the least; a row more for
+// each row's height more: a taller window, 4:3, 16:10), and which of a line are shown in them: online_room.cpp
+// This build's number among the betas of one version (a hotfix's: the same version, its downloads replaced), told the
+// lobby with a Rooms 2 room's create and enter: an older build is refused rooms (its Quick match and the rest as ever),
+// and its mark (a hotfix's) shown beside the version in the menu and the log (none: nothing shown)
+constexpr int ROOMS_BUILD = 6;
+constexpr const char *BUILD_MARK = "";   // (a release: none; a hotfix of it: "hotfix 1", shown in brackets)
+constexpr int ROOM2_LINE_ROWS = 15;
+int room2_line_fit(float page_h_dp);
+std::vector<int> room2_line_rows(int n, int pos, int rows);
 
 namespace online_menu {
 
@@ -448,4 +629,6 @@ std::string clean_room(const std::string &s);
 // A room code as typed: its letters only (no 0/O, 1/I/L), upper case, at most 6
 std::string clean_code(const std::string &s);
 
+extern int test_create_extra;   // (menutest: made-up rule rows more on Create room's form)
+extern bool room2_start_on_leave;   // (6b/6c: the room's page opened by itself: WATCH selected (a match on), else LEAVE ROOM; never READY)
 } // namespace online_menu

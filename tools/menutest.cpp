@@ -105,7 +105,7 @@ struct FakeLobby
 {
 	int fd = -1, port = 0;
 	std::mutex lock;
-	std::vector<std::string> asked;
+	std::vector<std::string> asked, bodies;   // (each request's first line, and its body)
 	std::function<std::pair<int, std::string>(const std::string &line)> answer;
 	std::atomic<bool> stop{ false };
 	std::thread thread;
@@ -142,7 +142,8 @@ struct FakeLobby
 					}
 				}
 				const std::string line = req.substr(0, req.find("\r\n"));
-				{ std::lock_guard<std::mutex> l(lock); asked.push_back(line); }
+				const size_t head_end = req.find("\r\n\r\n");
+				{ std::lock_guard<std::mutex> l(lock); asked.push_back(line); bodies.push_back(head_end == std::string::npos ? std::string() : req.substr(head_end + 4)); }
 				const auto [status, body] = answer ? answer(line) : std::pair<int, std::string>{ 404, "{\"error\":\"bad\"}" };
 				const std::string out = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
 				                        "\r\nConnection: close\r\n\r\n" + body;
@@ -195,6 +196,19 @@ void mouse(float x, float y)
 	menu->handle_event(e);
 }
 
+// the left button pressed or let go at (x, y), as SDL gives it (the pointer moved there first, as a real press)
+void button(bool down, float x, float y)
+{
+	mouse(x, y);
+	SDL_Event e{};
+	e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+	e.button.button = SDL_BUTTON_LEFT;
+	e.button.down = down;
+	e.button.x = x;
+	e.button.y = y;
+	menu->handle_event(e);
+}
+
 void text(const char *t)
 {
 	SDL_Event e{};
@@ -206,7 +220,7 @@ void text(const char *t)
 // The settings pages (main.cpp's: they need the game to be made, so here their rows as they are there, by the same
 // strings, each with its longest value): each page drawn, each row selected (its help under the rows), and every
 // line checked against its box. One picture a page: pages_<name>.png, its longest help showing.
-struct row { tr::text label; std::string help, value; bool heading = false, sub = false; };   // (heading: a section's title; sub: under the row above)
+struct row { std::string label, help, value; bool heading = false, sub = false; };   // (heading: a section's title; sub: under the row above)
 void page_shots(game_menu &gm, int w, int h, const char *file, tr::text title, const std::vector<row> &rows, const std::string &note = "")
 {
 	const bool top = title.id == tr::M_RESUME.id;   // (the main page: the menu's first, no name over its rows)
@@ -249,7 +263,9 @@ void pages(game_menu &gm, int w, int h)
 	page_shots(gm, w, h, "pages_main.png", M_RESUME, {   // (the main page: its rows' helps)
 		{ M_RESUME, M_RESUME_HELP, "" }, { P_DISPLAY, M_DISPLAY_HELP, "" }, { P_SOUND, M_SOUND_HELP, "" }, { P_GAME, M_GAME_HELP, "" },
 		{ M_ARCADE, M_ARCADE_HELP, "" }, { P_ONLINE, M_ONLINE_HELP, "" }, { P_CONTROLS, M_CONTROLS_MATCH_HELP, "" },
-		{ P_CHEATS, M_CHEATS_HELP, "" }, { M_QUIT, M_QUIT_HELP, "" } });
+		{ P_CHEATS, M_CHEATS_HELP, "" },
+		{ F(UPD_OUT, { { "v", "0.1.24" } }), UPD_OUT_HELP, UPD_GET },   // (a newer release out: update_check.h)
+		{ M_QUIT, M_QUIT_HELP, "" } });
 	// Display: its three pages' rows, each with what it's set to, and the free camera's; then each page (as main.cpp's
 	// display_page, picture_page, quality_page and screen_page), with every system's rows (more than any one has)
 	auto listed = [&](std::initializer_list<std::string> parts) {
@@ -305,7 +321,8 @@ void pages(game_menu &gm, int w, int h)
 		{ S_EFFECTS, S_EFFECTS_HELP, F(N_PERCENT, { { "n", "100" } }) } });
 	page_shots(gm, w, h, "pages_game.png", P_GAME, {
 		{ G_LANGUAGE, G_LANGUAGE_HELP, F(LANG_AUTO_IS, { { "lang", info(tr::current() == lang::en || tr::current() == lang::pseudo ? lang::pt_br : tr::current()).name } }) },
-		{ G_PLAY_STYLE, G_PLAY_STYLE_HELP, G_ARCADE }, { G_RESET, G_RESET_HELP, "" }, { G_LOG, G_LOG_HELP, on } });
+		{ G_PLAY_STYLE, G_PLAY_STYLE_HELP, G_ARCADE }, { G_RESET, G_RESET_HELP, "" }, { G_LOG, G_LOG_HELP, on },
+		{ G_UPDATES, G_UPDATES_HELP, on } });
 	{   // (Game > Language: each of its choices, its name in its own letters)
 		std::vector<row> v;
 		for (int i = 0; i < CHOICES; i++) v.push_back({ G_LANGUAGE, G_LANGUAGE_HELP, choice_name(tr::choice{ i }) });
@@ -403,7 +420,8 @@ void pages(game_menu &gm, int w, int h)
 	for (const std::string &t : { fill(CPU_NOTICE_CUT, { { "why", CPU_WHY_NO_DRIVER }, { "todo", CPU_TODO_OTHER_DRIVER } }),
 	                              fill(CPU_NOTICE_CUT, { { "why", CPU_WHY_TOO_LARGE }, { "todo", CPU_TODO_LOWER_SCALE } }), std::string(SETUP_HELD),
 	                              fill(SETUP_DONE_BOTH, { { "player", "1" }, { "other", "2" } }), std::string(CTL_RESET_FORGOTTEN), std::string(SETUP_STEAM),
-	                              tr::line(tr::THIS_MATCH, { { "terms", tr::line(TERM_NORMAL_FIGHTERS_OLD) } }).str(), std::string(LINK_FINISH_FIRST) }) {
+	                              tr::line(tr::THIS_MATCH, { { "terms", tr::line(TERM_NORMAL_FIGHTERS_OLD) } }).str(), std::string(LINK_FINISH_FIRST),
+	                              fill(UPD_TOAST, { { "v", "0.1.24" } }) }) {
 		gm.toast(t);
 		shot("", w, h);
 		for (const std::string &o : gm.overflow()) overflows.push_back("a toast: " + o);
@@ -486,6 +504,12 @@ int main(int argc, char **argv)
 	int fails = 0;
 	auto check = [&](bool ok, const char *what) { if (!ok) { fprintf(stderr, "menutest: FAIL %s\n", what); fails++; } else printf("ok   %s\n", what); };
 	auto top = [&] { return gm.top_name(); };
+	// (a picture's words not drawn over each other: the page's, the note's, a banner's, the versus screen's)
+	auto room2_clear = [&](const char *name) {
+		const std::vector<std::string> c = gm.clashes();
+		for (const std::string &x : c) check(false, (std::string(name) + ": " + x).c_str());
+		if (c.empty()) printf("ok   %s: no words over others\n", name);
+	};
 	auto poll_for = [&](double ms, std::function<bool()> until) {   // (the Online's work, in real time)
 		const uint64_t t0 = SDL_GetTicks();
 		while (SDL_GetTicks() - t0 < ms && !until()) { o.poll(double(SDL_GetTicks())); SDL_Delay(10); }
@@ -838,12 +862,195 @@ int main(int argc, char **argv)
 		gm.select_row(2);
 		key(SDL_SCANCODE_RETURN);   // (Create room: the name's set)
 		const bool listing = o.rooms_state() != 3;   // (as create_room_page has it: Rooms off, no row to be listed by)
-		const int c_listed = listing ? 1 : -1, c_go = listing ? 2 : 1;
+		const int c_listed = listing ? 1 : -1, c_rule = listing ? 2 : 1, c_go = c_rule + 4;   // (the room's rules between Listed and Create)
 		printf("Create room: Rooms %s at the lobby, so %s\n", listing ? "on (or not known)" : "off", listing ? "Listed in Rooms offered" : "no Listed in Rooms");
 		check(top() == tr::P_CREATE_ROOM.c_str() && gm.selected() == c_go && s.room_who == 0, "Create room: on Create, not listed (the code only) as ever");
 		gm.select_row(c_go + 1);
-		check(gm.selected() == c_go, listing ? "Create room: its name, Listed in Rooms and Create" : "Rooms off: Create room has its name and Create only, no Listed in Rooms");
+		check(gm.selected() == c_go, listing ? "Create room: its name, Listed in Rooms, the room's rules and Create" : "Rooms off: Create room has its name, the room's rules and Create, no Listed in Rooms");
+		auto rule_values = [&] { std::vector<std::string> v; for (int i = 0; i < 3; i++) v.push_back(gm.row_value(size_t(c_rule + i))); return v; };
+		auto defaults = [&] { std::vector<std::string> v; for (tr::text t : std::initializer_list<tr::text>{ tr::OFF, tr::OFF, tr::ROOM2_NO_LIMIT }) v.push_back(std::string(t)); return v; };
+		check(gm.boxes("crmore").empty(), "Create room: all the rules in view: no more-bars, nor their place");
+		check(rule_values() == defaults(), "Create room: the rules at the defaults (side Off, random Off, no limit)");
+		settle_check("create_room.png", w, h);
 		shot("create_room.png", w, h);
+		room2_clear("create_room.png");
+		{   // the room's rules: Left / Right (keys and the pad's), Enter, the pad's A and a click each change them; never this player's saved ones
+			const bool side0 = s.rule_side, dural0 = s.rule_dural, stage0 = s.rule_stage;
+			const int max0 = s.rule_max;
+			gm.select_row(c_rule);
+			key(SDL_SCANCODE_RIGHT);   // (Winner may change side: On)
+			check(gm.row_value(size_t(c_rule)) == std::string(tr::ON) && gm.selected() == c_rule, "Create room: Right changes the rule, the row stays selected");
+			pad(SDL_GAMEPAD_BUTTON_DPAD_LEFT);   // (and back, by the pad's Left)
+			check(gm.row_value(size_t(c_rule)) == std::string(tr::OFF), "Create room: the pad's Left changes it back");
+			gm.select_row(c_rule + 2);
+			key(SDL_SCANCODE_RETURN);   // (Players in the room: 2)
+			pad(SDL_GAMEPAD_BUTTON_SOUTH);   // (the pad's A: 3)
+			key(SDL_SCANCODE_LEFT);   // (Left: back to 2)
+			check(gm.row_value(size_t(c_rule + 2)) == "2", ("Create room: Players by Enter, the pad's A and Left (" + gm.row_value(size_t(c_rule + 2)) + ")").c_str());
+			{   // a click on a rule's row: its next value
+				std::vector<game_menu::box> rows = gm.boxes("row");
+				if (int(rows.size()) > c_rule + 1) {
+					const auto &b = rows[size_t(c_rule + 1)];
+					button(true, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2);
+					button(false, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2);
+				}
+				check(gm.row_value(size_t(c_rule + 1)) == std::string(tr::ON), "Create room: a click on a rule changes it");
+			}
+			for (int i = 0; i < 8; i++) { shot("", w, h); SDL_Delay(40); }
+			shot("create_room_rule.png", w, h);   // (a rule selected: the panel its)
+			{   // Winner may change character's help (VF1/VF2's the longest: D-20's line on Random) within its strip, in every language
+				const int was = gm.selected();
+				gm.select_row(c_go - 1);
+				for (int i = 0; i < 6; i++) { shot("", w, h); SDL_Delay(20); }
+				for (const std::string &o : gm.overflow()) overflows.push_back("create_room, Winner may change character: " + o);
+				const std::string fit = gm.page_fit();
+				check(fit.empty(), ("Create room: Winner may change character's help fits its strip (" + fit + ")").c_str());
+				gm.select_row(was);
+			}
+			room2_clear("create_room_rule.png");
+			check(s.rule_side == side0 && s.rule_dural == dural0 && s.rule_stage == stage0 && s.rule_max == max0, "Create room: the rules never kept as this player's");
+			// the Name row: Left / Right do nothing there (its name's typed on a page of its own)
+			const std::string name0 = s.room_name;
+			gm.select_row(0);
+			key(SDL_SCANCODE_RIGHT);
+			pad(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+			check(gm.selected() == 0 && s.room_name == name0 && top() == tr::P_CREATE_ROOM.c_str(), "Create room: Left / Right on Name: nothing, Name still selected");
+			// the pad's Up / Down still reach every control: Create from the last rule, the last rule from Create
+			gm.select_row(c_go - 1);
+			pad(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+			check(gm.selected() == c_go, "Create room: the pad's Down from the last rule: CREATE");
+			pad(SDL_GAMEPAD_BUTTON_DPAD_UP);
+			check(gm.selected() == c_go - 1, "Create room: the pad's Up from CREATE: the last rule");
+			// opened again: the defaults again
+			key(SDL_SCANCODE_ESCAPE);
+			gm.select_row(2);
+			key(SDL_SCANCODE_RETURN);
+			check(top() == tr::P_CREATE_ROOM.c_str() && rule_values() == defaults(), "Create room opened again: the rules at the defaults again");
+			// 9 rules in all (made-up ones past the real 3: more to come): at most 5 shown, the list scrolling in its box; down to
+			// the last and back up (at most 6 shown), each step: the selected row in view, "more" above / below just when rows are out of view,
+			// nothing over anything, the help strip and CREATE where they were. Pictures at the top, the middle and the end
+			key(SDL_SCANCODE_ESCAPE);
+			online_menu::test_create_extra = 9 - 4;
+			gm.select_row(2);
+			key(SDL_SCANCODE_RETURN);
+			const int last = c_go + 9 - 4 - 1;
+			const std::vector<game_menu::box> strip0 = gm.boxes("crstrip"), go0 = gm.boxes("crgo");
+			int bad = 0, steps = 0;
+			auto look = [&](const char *pic) {
+				for (int i = 0; i < 4; i++) { shot("", w, h); SDL_Delay(20); }
+				const std::vector<game_menu::box> list = gm.boxes("crlist"), selb = gm.boxes("selected"), up = gm.boxes("up"), down = gm.boxes("down"),
+				                                  strip = gm.boxes("crstrip"), go = gm.boxes("crgo");
+				if (list.size() != 1 || selb.empty() || strip.size() != 1 || go.size() != 1) { bad++; return; }
+				const game_menu::box &L = list[0];
+				auto in = [&](const game_menu::box &b) { return b.y0 >= L.y0 - 1 && b.y1 <= L.y1 + 1; };
+				// (the rules' rows wholly in the list's box and drawn: those shown)
+				const bool sel_in = gm.selected() < c_rule || gm.selected() > last || in(selb[0]);
+				std::vector<int> shown_rows;
+				for (int i = c_rule; i <= last; i++) { game_menu::box b; if (gm.row_box(i, b) && in(b)) shown_rows.push_back(i); }
+				const int first_in = shown_rows.empty() ? -1 : shown_rows.front(), last_in = shown_rows.empty() ? -1 : shown_rows.back();
+				// (the bars: how many rows are out of view above and below, none: empty)
+				const int n_up = first_in < 0 ? 0 : first_in - c_rule, n_down = last_in < 0 ? 0 : last - last_in;
+				const std::string up_text = gm.class_text("crmore up"), down_text = gm.class_text("crmore down");
+				const std::string up_want = n_up ? tr::fill(tr::CREATE_MORE_ABOVE, { { "n", std::to_string(n_up) } }) : std::string();
+				const std::string down_want = n_down ? tr::fill(tr::CREATE_MORE_BELOW, { { "n", std::to_string(n_down) } }) : std::string();
+				const bool want_up = n_up > 0, want_down = n_down > 0;
+				(void)up; (void)down;
+				const bool ok = sel_in && int(shown_rows.size()) == 6 && up_text == up_want && down_text == down_want && gm.clashes().empty() &&
+				                strip[0].y0 == strip0[0].y0 && strip[0].y1 == strip0[0].y1 && go[0].y0 == go0[0].y0;
+				if (!ok) { bad++; printf("menutest: scroll step %d: selected %d, shown %d..%d (%zu), more up '%s' (want '%s'), down '%s' (want '%s'), sel in %d, clashes %zu\n", steps, gm.selected(), first_in, last_in,
+				                         shown_rows.size(), up_text.c_str(), up_want.c_str(), down_text.c_str(), down_want.c_str(), int(sel_in), gm.clashes().size()); (void)want_up; (void)want_down; }
+				steps++;
+				if (pic) { shot(pic, w, h); room2_clear(pic); printf("ok   %s: the bars '%s' / '%s'\n", pic, up_text.c_str(), down_text.c_str()); }
+			};
+			gm.select_row(c_rule);
+			look("create_room_scroll_top.png");
+			for (int i = c_rule; i < last; i++) { key(SDL_SCANCODE_DOWN); look(i + 1 == c_rule + 6 ? "create_room_scroll_middle.png" : nullptr); }
+			check(gm.selected() == last, "Create room, 9 rules: Down to the last");
+			look("create_room_scroll_end.png");
+			for (int i = last; i > c_rule; i--) { key(SDL_SCANCODE_UP); look(nullptr); }
+			check(gm.selected() == c_rule && bad == 0, ("Create room, 9 rules: down to the last and back up, " + std::to_string(steps) + " steps: the selected row in view, more-marks right, nothing over anything, the strip and CREATE still (" + std::to_string(bad) + " wrong)").c_str());
+			gm.select_row(last);
+			shot("", w, h);
+			key(SDL_SCANCODE_DOWN);
+			check(gm.selected() == last + 1, "Create room: Down from the last made-up rule: CREATE");
+			online_menu::test_create_extra = 0;
+			key(SDL_SCANCODE_ESCAPE);
+			gm.select_row(2);
+			key(SDL_SCANCODE_RETURN);
+			gm.select_row(c_go);
+		}
+#ifndef _WIN32
+		{   // TRY AGAIN after a create that failed: the room asked for with the form's rules again (kept as this player's since 28 Nov)
+			FakeLobby fl;
+			fl.answer = [](const std::string &) { return std::pair<int, std::string>{ 503, "{\"error\":\"busy\"}" }; };   // (no room made: it couldn't open)
+			check(fl.open(), "a lobby of the test's own (one that makes no room)");
+			const bool hide0 = s.hide_ip, side0 = s.rule_side;
+			const int max0 = s.rule_max;
+			s.hide_ip = false;
+			s.rule_side = false;   // (this player's saved: side Off, no limit)
+			s.rule_max = 0;
+			s.lobby = "http://127.0.0.1:" + std::to_string(fl.port);
+			gm.select_row(c_rule);
+			key(SDL_SCANCODE_RIGHT);   // (on the form: Winner may change side On)
+			gm.select_row(c_rule + 2);
+			key(SDL_SCANCODE_RIGHT);   // (Players in the room: 2)
+			const bool form_ok = gm.row_value(size_t(c_rule)) == std::string(tr::ON) && gm.row_value(size_t(c_rule + 2)) == "2";
+			auto creates = [&] {   // (the creates asked of the lobby: their bodies)
+				std::vector<std::string> v;
+				std::lock_guard<std::mutex> l(fl.lock);
+				for (size_t i = 0; i < fl.asked.size(); i++) if (fl.asked[i].find("/v2/room/create") != std::string::npos) v.push_back(fl.bodies[i]);
+				return v;
+			};
+			auto form_rules = [](const std::string &b) { return b.find("\"rules\":{\"side\":true,") != std::string::npos && b.find(",\"max\":2,") != std::string::npos; };
+			gm.select_row(c_go);
+			key(SDL_SCANCODE_RETURN);   // (CREATE)
+			poll_for(20000, [&] { return !o.join_failure().empty(); });
+			again();
+			const std::vector<std::string> first = creates();
+			check(form_ok && first.size() == 1 && form_rules(first[0]) && !o.join_failure().empty() && o.last_try() == Online::Try::room2_create,
+			      ("Create room, its rules changed on the form: asked with them, and it couldn't open (" + o.join_failure() + ")").c_str());
+			key(SDL_SCANCODE_RETURN);   // (TRY AGAIN)
+			poll_for(20000, [&] { return creates().size() >= 2 && !o.join_failure().empty(); });
+			const std::vector<std::string> both = creates();
+			check(both.size() == 2 && form_rules(both[1]) && s.rule_side && s.rule_max == 2,   // (release: the form's rules kept as the player's, reno 28 Nov)
+			      ("TRY AGAIN after a create that failed: the form's rules again (side On, 2 players), kept as the player's too (" + (both.size() == 2 ? both[1].substr(both[1].find("\"rules\"") == std::string::npos ? 0 : both[1].find("\"rules\""), 80) : std::to_string(both.size()) + " creates") + ")").c_str());
+			o.stop();
+			o.forget_failure();
+			s.lobby = "none";
+			s.hide_ip = hide0;
+			s.rule_side = side0;
+			s.rule_max = max0;
+			again();
+			gm.select_row(2);
+			key(SDL_SCANCODE_RETURN);   // (Create room again, for what follows)
+			gm.select_row(c_go);
+			check(top() == tr::P_CREATE_ROOM.c_str() && gm.selected() == c_go, "Create room opened again after");
+		}
+		{   // R-68: a Rooms 2 room's code entered with the room full: told so, not /v1's "someone's already joining"
+			FakeLobby fl;
+			fl.answer = [](const std::string &line) {
+				if (line.find("/v2/room/enter") != std::string::npos) return std::pair<int, std::string>{ 409, "{\"error\":\"full\"}" };
+				return std::pair<int, std::string>{ 503, "{\"error\":\"x\"}" };
+			};
+			check(fl.open(), "a lobby of the test's own (a full room)");
+			const std::string lobby0 = s.lobby;
+			const bool hide0 = s.hide_ip;
+			s.hide_ip = false;
+			s.lobby = "http://127.0.0.1:" + std::to_string(fl.port);
+			tr::line e2;
+			if (!o.room2_enter(s, "KXQ4M7", e2)) fprintf(stderr, "menutest: enter: %s\n", e2.en().c_str());
+			poll_for(20000, [&] { return !o.join_failure().empty(); });
+			check(o.join_failure() == std::string(tr::ROOM2_ROOM_FULL), ("R-68: a full room's code: \"The room is full\" (" + o.join_failure() + ")").c_str());
+			o.stop();
+			o.forget_failure();
+			s.lobby = lobby0;
+			s.hide_ip = hide0;
+			again();
+			gm.select_row(2);
+			key(SDL_SCANCODE_RETURN);
+			gm.select_row(c_go);
+		}
+#endif
 		if (c_listed >= 0) {
 			gm.select_row(c_listed);
 			key(SDL_SCANCODE_RETURN);
@@ -1034,7 +1241,7 @@ int main(int argc, char **argv)
 			check(ok && top() == tr::P_YOUR_NAME.c_str() && o.phase() == Online::Phase::off, "a link's join with no name yet: the name asked for first");
 			text("AKIRA");
 			key(SDL_SCANCODE_RETURN);
-			check(s.name == "AKIRA" && top() == tr::P_ONLINE.c_str() && gm.depth() == 2 && o.phase() == Online::Phase::joining && o.room_code() == "KXQ-4M7",
+			check(s.name == "AKIRA" && top() == tr::P_ONLINE.c_str() && gm.depth() == 2 && (o.phase() == Online::Phase::joining || o.in_room2()) && o.room_code() == "KXQ-4M7",
 			      ("then on into the link's room, one Online page (" + o.room_code() + ", " + std::to_string(gm.depth()) + " deep)").c_str());
 			o.stop();
 			// the watcher's Play next, with no name yet: the same
@@ -1049,8 +1256,8 @@ int main(int argc, char **argv)
 			check(top() == tr::P_YOUR_NAME.c_str() && o.watching(), "Play next with no name yet: the name asked for first, still watching");
 			text("AKIRA");
 			key(SDL_SCANCODE_RETURN);
-			check(s.name == "AKIRA" && !gm.is_open() && o.phase() == Online::Phase::joining && o.room_code() == "QX7-KMP",
-			      ("then the room joined to play next (" + o.room_code() + ")").c_str());
+			check(s.name == "AKIRA" && !gm.is_open() && (o.phase() == Online::Phase::joining || o.in_room2()) && o.room_code() == "QX7-KMP",
+			      ("then the room joined to play next (" + o.room_code() + ": a Rooms 2 room's line asked first, a room as before's joined if the lobby says so)").c_str());
 			o.stop();
 			o.forget_failure();
 			s.name = "MRFINSTER";
@@ -1089,9 +1296,9 @@ int main(int argc, char **argv)
 			gm.select_row(2);
 			key(SDL_SCANCODE_RETURN);   // (Create room)
 			shot("create_room_unlisted.png", w, h);
-			check(top() == tr::P_CREATE_ROOM.c_str() && gm.selected() == 1, "Rooms off at the lobby: Create room has no Listed in Rooms (on Create)");
-			gm.select_row(2);
-			check(gm.selected() == 1, "its name and Create only");
+			check(top() == tr::P_CREATE_ROOM.c_str() && gm.selected() == 1 + 4, "Rooms off at the lobby: Create room has no Listed in Rooms (on Create)");
+			gm.select_row(2 + 3);
+			check(gm.selected() == 1 + 4, "its name, the room's rules and Create only");
 			key(SDL_SCANCODE_ESCAPE);
 			s.lobby = lobby_before;
 			o.set_rooms({});
@@ -1108,7 +1315,7 @@ int main(int argc, char **argv)
 			key(SDL_SCANCODE_RETURN);   // (Join: an open room's first)
 			check(top() == tr::P_ENTER_CODE.c_str(), "Join on a locked room's page: its code asked for");
 			text("KXQ4M7");
-			check(top() == tr::P_ONLINE.c_str() && gm.depth() == depth && o.phase() == Online::Phase::joining,
+			check(top() == tr::P_ONLINE.c_str() && gm.depth() == depth && (o.phase() == Online::Phase::joining || o.in_room2()),
 			      ("the code typed: joining, one Online page (" + std::to_string(gm.depth()) + " deep, " + std::to_string(depth) + " before)").c_str());
 			o.stop();
 			o.set_rooms({});
@@ -1335,6 +1542,32 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 20; i++) { shot("", w, h); SDL_Delay(20); }
 	shot("versus_long.png", w, h);
 	for (int i = 0; i < 20; i++) { shot("", w, h); SDL_Delay(200); }   // (gone after its 3.5 s)
+	{   // a note as a match starts (a Rooms 2 room's "This match: ...", the room's banner HERE COMES A NEW CHALLENGER): held
+		// back while the versus screen is up, its words not over "Connected directly / Both press Start"; then over the game
+		gm.show_versus({ tr::VS_PLAYER_1_HOST, "MRFINSTER", tr::VS_PLAYER_2, "AKIRAFAN", tr::fill(tr::VS_DIRECT_MS, { { "ms", "19" } }), tr::VS_BOTH_PRESS_START, false, "AU", "JP" });
+		gm.set_banner(tr::ROOM2_NEW_CHALLENGER, "AKIRAFAN");
+		gm.toast(tr::line(tr::THIS_MATCH, { { "terms", tr::line(tr::TERM_NORMAL_FIGHTERS_OLD) } }).str(), 6);
+		for (int i = 0; i < 20; i++) { shot("", w, h); SDL_Delay(20); }
+		shot("versus_note.png", w, h);
+		room2_clear("versus_note.png");
+		check(gm.toast_showing(), "a note while the versus screen is up: held, not gone");
+		for (int i = 0; i < 20 && gm.versus_showing(); i++) { shot("", w, h); SDL_Delay(200); }
+		gm.set_banner("");
+		for (int i = 0; i < 3; i++) { shot("", w, h); SDL_Delay(20); }
+		shot("versus_note_after.png", w, h);
+		room2_clear("versus_note_after.png");
+		check(gm.toast_showing() && !gm.versus_showing(), "the note after the versus screen: over the game, its time from then");
+		// a notice's card up (Match over, a watched match between two) with a room's banner (GET READY) and a note: the
+		// banner under the card, the note held
+		gm.set_notice(tr::MATCH_OVER, tr::fill(tr::BANNER_WAITING_FOR, { { "name", "WWWWWWWWWW" } }));
+		gm.set_banner(tr::fill(tr::ROOM2_GET_READY_N, { { "n", "3" } }), tr::fill(tr::ROOM2_YOU_PLAY, { { "name", "WWWWWWWWWW" } }) + "   " + std::string(tr::ROOM2_NOT_NOW));
+		for (int i = 0; i < 3; i++) { shot("", w, h); SDL_Delay(20); }
+		shot("notice_banner_note.png", w, h);
+		room2_clear("notice_banner_note.png");
+		gm.set_notice("");
+		gm.set_banner("");
+		gm.toast("");
+	}
 	gm.set_banner(tr::BANNER_PRESS, "", "OPTIONS");
 	shot("press_start.png", w, h);
 	gm.set_banner(tr::fill(tr::BANNER_WAITING_FOR, { { "name", "AKIRAFAN" } }), tr::BANNER_TO_PRESS_START);
@@ -1344,6 +1577,18 @@ int main(int argc, char **argv)
 	gm.set_banner("");
 	{   // (the connection bar in a match: each cell's words in the middle of its box)
 		game_menu::net_cells c;
+	// Rooms 2's banners over the game: the ready check's countdown, you're next, a new challenger, the loser's
+	gm.set_banner(tr::fill(tr::ROOM2_GET_READY_N, { { "n", "3" } }), tr::fill(tr::ROOM2_YOU_PLAY, { { "name", "AKIRAFAN" } }) + "   " + std::string(tr::ROOM2_NOT_NOW));
+	check(std::string(tr::ROOM2_NOT_NOW).find("{key}") == std::string::npos && std::string(tr::ROOM2_NOT_NOW).find("AWAY") != std::string::npos,
+	      "D-19: the ready check's hint names no key or button for AWAY (only the menu's SKIP THIS TURN sets it)");
+	shot("room2_ready_banner.png", w, h);
+	gm.set_banner(tr::ROOM2_NEW_CHALLENGER, "WWWWWWWWWW");
+	shot("room2_challenger.png", w, h);
+	gm.set_banner(tr::fill(tr::ROOM2_LOST_NEXT, { { "name", "WWWWWWWWWW" } }), tr::ROOM2_TO_LINE);
+	shot("room2_lost.png", w, h);
+	gm.set_banner(room2_streak_text(12), tr::fill(tr::ROOM2_FORFEIT, { { "name", "WWWWWWWWWW" } }));
+	shot("room2_forfeit.png", w, h);
+	gm.set_banner("");   // (not left up over the pictures after: the room page's)
 		c.name = "MRFINSTER"; c.ping = 25; c.delay = 1; c.rollback = 0; c.relay = true;
 		gm.set_net(c);
 		shot("net_cells.png", w, h);
@@ -1396,6 +1641,424 @@ int main(int argc, char **argv)
 		check(links::hand_over(dir.string(), "vf2recomp://vf2/join/KXQ4M7"), "a link handed to the first");
 		kill(first, SIGKILL);
 		waitpid(first, nullptr, 0);
+	{   // a Rooms 2 room's own page (online_room.h): the table and its streak, the line of 3 in order with this player's
+		// place marked; called, the ready check's countdown; the creator's settings
+		o.stop();
+		gm.close();
+		gm.open(root());
+		const std::string table = R"("table":{"a":{"name":"AKIRAFAN","country":"JP"},"b":{"name":"LAUCHAN","country":"KR"},"phase":"PLAYING","streak":3,"holder":"a","n":5,"last":null})";
+		o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":true},)" + table +
+		                 R"(,"line":[{"name":"PAIPAI","country":"US","ready":false},{"name":"MRFINSTER","country":"GB","ready":true},{"name":"JACKYB","country":"FR","ready":true}],"you":{"mid":"x","pos":2,"ready":true},"ready":null,"watch":"KXQ4M7"})");
+		gm.push(online_menu::page(o, s, gm, changed));
+		check(o.room2_member() && o.room2()->line.size() == 3 && o.room2()->pos == 2, "Rooms 2: a member, 2nd of 3 in the line");
+		settle_check("room2_page.png", w, h);
+		shot("room2_page.png", w, h);
+		check(gm.depth() == 2 && top() == tr::P_ONLINE.c_str(), "Rooms 2: the room's own page is the Online page");
+		o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)" + table +
+		                 R"(,"line":[{"name":"MRFINSTER","country":"GB"},{"name":"PAIPAI","country":"US"},{"name":"JACKYB","country":"FR"},{"name":"WWWWWWWWWW","country":"AU"},{"name":"E","country":""},{"name":"F","country":""},{"name":"G","country":""},{"name":"H","country":""},{"name":"I","country":""}],"you":{"mid":"x","pos":1,"misses":0},"ready":{"pos":1,"deadline_ms":12000,"you":true},"watch":"KXQ4M7"})");
+		again();
+		check(o.room2_ready_left() >= 11 && o.room2_ready_left() <= 12, ("Rooms 2: called: the ready check's seconds (" + std::to_string(o.room2_ready_left()) + ")").c_str());
+		shot("room2_called.png", w, h);
+		{   // called: the first button READY NOW (seated at once), NOT NOW under it (AWAY), never a READY that turns to AWAY
+			check(gm.selected() == 0, "Rooms 2: called: the first button selected");
+			key(SDL_SCANCODE_RETURN);
+			check(o.room2_ready_left() < 0 && o.room2()->me_ready && o.room2()->pending("ready") && !o.room2()->pending("away"),
+			      "Rooms 2: called: the first button is READY NOW (ready said, seated at once), not AWAY");
+			o.set_room2_test("");
+		}
+		{   // the page made again as the room changes keeps the button selected (by its id), wherever it is now; a state that
+			// changes nothing shown doesn't make the page again
+			const std::string head = R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)" + table;
+			const std::string line3 = R"(,"line":[{"name":"PAIPAI","country":"US","ready":true},{"name":"MRFINSTER","country":"GB","ready":true},{"name":"JACKYB","country":"FR","ready":true}],)";
+			o.set_room2_test(head + line3 + R"("you":{"mid":"x","pos":2,"ready":true},"ready":null,"watch":"KXQ4M7"})");
+			again();
+			key(SDL_SCANCODE_DOWN);
+			key(SDL_SCANCODE_DOWN);
+			const int was = gm.selected();
+			check(was == 2, ("Rooms 2: in the line, LEAVE LINE selected (" + std::to_string(was) + ")").c_str());
+			const int v0 = o.room2_version();
+			o.set_room2_test(head + line3 + R"("you":{"mid":"x","pos":2,"ready":true},"ready":null,"watch":"KXQ4M7"})");
+			check(o.room2_version() == v0, "Rooms 2: the same state again: the page not made again");
+			o.set_room2_test(head + R"(,"line":[{"name":"MRFINSTER","country":"GB","ready":true},{"name":"JACKYB","country":"FR","ready":true}],"you":{"mid":"x","pos":1,"ready":true},"ready":{"pos":1,"deadline_ms":3000,"you":true},"watch":"KXQ4M7"})");
+			check(o.room2_version() != v0, "Rooms 2: called: the page made again");
+			again();
+			check(gm.selected() == 3, ("Rooms 2: called, READY NOW and NOT NOW over it: LEAVE LINE still selected (" + std::to_string(gm.selected()) + ")").c_str());
+			shot("room2_called_kept.png", w, h);
+			room2_clear("room2_called_kept.png");
+			key(SDL_SCANCODE_UP);
+			key(SDL_SCANCODE_UP);
+			key(SDL_SCANCODE_UP);
+			check(gm.selected() == 0, "Rooms 2: called: READY NOW at the top");
+			o.set_room2_test(head + line3 + R"("you":{"mid":"x","pos":2,"ready":true},"ready":null,"watch":"KXQ4M7"})");
+			again();
+			check(gm.selected() == 0, "Rooms 2: the call over: READY NOW's place, READY: ON, still selected");
+			key(SDL_SCANCODE_DOWN);
+			key(SDL_SCANCODE_DOWN);
+			key(SDL_SCANCODE_DOWN);   // (LEAVE ROOM)
+			o.set_room2_test(head + line3 + R"("you":{"mid":"x","pos":3,"ready":false},"ready":null,"watch":"KXQ4M7"})");
+			again();
+			check(gm.selected() == 3, "Rooms 2: the line moved: LEAVE ROOM still selected");
+			// (a place past the line's end, as a lobby's state might say for a moment: no row past it)
+			o.set_room2_test(head + R"(,"line":[{"name":"PAIPAI","country":"US"}],"you":{"mid":"x","pos":30,"ready":true},"ready":null,"watch":"KXQ4M7"})");
+			again();
+			check(room2_line_rows(1, 30, ROOM2_LINE_ROWS) == std::vector<int>{ 0 } && room2_line_rows(20, 30, ROOM2_LINE_ROWS).back() == -6,
+			      "Rooms 2's line: a place past its end, no row past it");
+			shot("room2_pos_past.png", w, h);
+			o.set_room2_test("");
+		}
+		{   // the mouse: the room's page made again while the left button is down (the room changed: called meanwhile, READY
+			// NOW and SKIP THIS TURN over the row pressed; the table down to one) waits for its release, and the click is the
+			// row's that was pressed, by its id, wherever it is now (LEAVE LINE stays LEAVE LINE, never the row now in its
+			// place); a row gone by then: no click at all, never a row past the page's end
+			const std::string head = R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)";
+			const std::string line3 = R"(,"line":[{"name":"PAIPAI","country":"US","ready":true},{"name":"MRFINSTER","country":"GB","ready":true},{"name":"JACKYB","country":"FR","ready":true}],)";
+			const std::string in_line = head + table + line3 + R"("you":{"mid":"x","pos":2,"ready":true},"ready":null,"watch":"KXQ4M7"})";
+			const std::string called = head + table + R"(,"line":[{"name":"MRFINSTER","country":"GB","ready":true},{"name":"JACKYB","country":"FR","ready":true}],"you":{"mid":"x","pos":1,"ready":true},"ready":{"pos":1,"deadline_ms":9000,"you":true},"watch":"KXQ4M7"})";
+			const std::string alone = head + R"("table":{"a":{"name":"AKIRAFAN","country":"JP"},"b":null,"phase":"SOLO","streak":0,"holder":"a","n":5,"last":null},"line":[{"name":"PAIPAI","country":"US"}],"you":{"mid":"x","pos":-1,"watcher":true,"misses":0},"watchers":1,"ready":null,"watch":"KXQ4M7"})";
+			auto mid = [](const game_menu::box &b) { return std::make_pair((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); };
+			o.set_room2_test(in_line);
+			again();
+			std::vector<game_menu::box> rows = gm.boxes("row");
+			check(rows.size() == 4, ("Rooms 2's mouse: in the line, 4 buttons (" + std::to_string(rows.size()) + ")").c_str());
+			if (rows.size() == 4) {
+				// LEAVE LINE (the 3rd) pressed; called before it's let go: the page made again only at the release
+				auto [x, y] = mid(rows[2]);
+				gm.set_test_held(1);
+				button(true, x, y);
+				o.set_room2_test(called);
+				again();
+				button(false, x, y);
+				gm.set_test_held(-1);
+				check(o.room2() && o.room2()->pending("leave_line") && gm.top_name() == tr::P_ONLINE.c_str(),
+				      "Rooms 2's mouse: LEAVE LINE pressed, called before the release: LEAVE LINE's click (not WATCH, now in its place)");
+			}
+			o.set_room2_test("");
+			o.set_room2_test(called);
+			again();
+			rows = gm.boxes("row");
+			check(rows.size() == 5, ("Rooms 2's mouse: called, 5 buttons (" + std::to_string(rows.size()) + ")").c_str());
+			if (rows.size() == 5) {
+				// WATCH (the 3rd) pressed; meanwhile out of the line and the table down to one: WATCH gone, and the page's 2 rows
+				// short of the one pressed: no click
+				auto [x, y] = mid(rows[2]);
+				const int dropped = gm.dropped_clicks();
+				gm.set_test_held(1);
+				button(true, x, y);
+				o.set_room2_test(alone);
+				again();
+				button(false, x, y);
+				gm.set_test_held(-1);
+				check(o.room2() && o.room2()->outbox.empty() && gm.top_name() == tr::P_ONLINE.c_str() && o.in_room2() && gm.dropped_clicks() == dropped + 1,
+				      "Rooms 2's mouse: WATCH pressed, gone by the release (2 rows left): no click, nothing past the rows");
+				// and a click with nothing changed under it takes as ever
+				rows = gm.boxes("row");
+				if (!rows.empty()) {
+					auto [x2, y2] = mid(rows[0]);
+					button(true, x2, y2);
+					button(false, x2, y2);
+					check(o.room2() && o.room2()->pending("join_line"), "Rooms 2's mouse: a click with the page as it was: JOIN THE LINE");
+				}
+			}
+			o.set_room2_test("");
+		}
+		{   // COPY CODE at the table during a match: the room's page made again (a match's, every half second) between the
+			// press and the release: the code copied all the same, and "Copied" kept for its seconds as the page is made again
+			o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":true},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":{"name":"LAUCHAN","country":"KR"},"phase":"PLAYING","streak":0,"holder":"a","n":1,"last":null},"line":[],"you":{"mid":"x","pos":0,"side":"a","ready":true},"watchers":0,"ready":null,"watch":"KXQ4M7"})");
+			again();
+			std::vector<game_menu::box> rows = gm.boxes("row");
+			check(rows.size() == 4, ("Rooms 2: the creator at the table, 4 buttons, COPY CODE the 2nd (" + std::to_string(rows.size()) + ")").c_str());
+			if (rows.size() == 4) {
+				const float x = (rows[1].x0 + rows[1].x1) / 2, y = (rows[1].y0 + rows[1].y1) / 2;
+				auto clip = [] { char *c = SDL_GetClipboardText(); std::string t = c ? c : ""; SDL_free(c); return t; };
+				SDL_SetClipboardText("none");
+				gm.set_test_held(1);
+				button(true, x, y);
+				gm.refresh();
+				gm.render(false);
+				gm.set_test_held(0);
+				button(false, x, y);
+				gm.set_test_held(-1);
+				check(clip() == o.room_code() && !o.room_code().empty(), ("Rooms 2: COPY CODE pressed, the page made again before the release: the code copied (" + clip() + ")").c_str());
+				again();
+				shot("", w, h);
+				check(!gm.boxes("good").empty(), "Rooms 2: \"Copied\" still shown after the page is made again");
+				// its seconds up on a page nothing else changes: the page made again by itself, "Copied" gone
+				const uint64_t t0 = SDL_GetTicks();
+				while (SDL_GetTicks() - t0 < 6000 && !gm.boxes("good").empty()) { shot("", w, h); SDL_Delay(50); }
+				const double took = double(SDL_GetTicks() - t0) / 1000;
+				check(gm.boxes("good").empty() && took > 2.5 && took < 4.6, ("Rooms 2: \"Copied\" gone at its 4 s, nothing else made the page again (" + std::to_string(took) + " s after)").c_str());
+				// copied, then that room left and another entered at once: not "Copied" there
+				gm.select_row(1);
+				key(SDL_SCANCODE_RETURN);
+				shot("", w, h);
+				const bool shown = !gm.boxes("good").empty();
+				const std::string st = R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":true},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":{"name":"LAUCHAN","country":"KR"},"phase":"PLAYING","streak":0,"holder":"a","n":1,"last":null},"line":[],"you":{"mid":"x","pos":0,"side":"a","ready":true},"watchers":0,"ready":null,"watch":"KXQ4M7"})";
+				o.set_room2_test("");
+				o.stop();   // (out of it: a room left)
+				o.set_room2_test(st, "QX7KMP");   // (and another's page)
+				again();
+				shot("", w, h);
+				check(shown && gm.boxes("good").empty(), "Rooms 2: COPY CODE, then the room left and another entered: no \"Copied\" in that one");
+			}
+			o.set_room2_test("");
+		}
+		{   // the lobby's states in order: one older than the last applied (a poll's answer sent before it, the table's match
+			// number lower) not applied; the lobby's seq when it sends one; a state that says the room's closed ends it
+			const std::string head = R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)";
+			auto st = [&](int n, int pos, const std::string &more = "") {
+				return head + R"("table":{"a":{"name":"AKIRAFAN","country":"JP"},"b":{"name":"LAUCHAN","country":"KR"},"phase":"PLAYING","streak":1,"holder":"a","n":)" +
+				       std::to_string(n) + R"(,"last":null},"line":[{"name":"PAIPAI","country":"US"},{"name":"MRFINSTER","country":"GB"},{"name":"JACKYB","country":"FR"}],"you":{"mid":"x","pos":)" +
+				       std::to_string(pos) + R"(,"ready":true},"ready":null,"watch":"KXQ4M7")" + more + "}";
+			};
+			o.set_room2_test(st(5, 2));
+			check(o.room2_test_state(st(6, 1), 1000) && o.room2()->pos == 1, "Rooms 2's states: a newer one applied");
+			check(!o.room2_test_state(st(5, 3), 2000) && o.room2()->pos == 1, "Rooms 2's states: an older match number not applied");
+			check(!o.room2_test_state(st(6, 3), 500) && o.room2()->pos == 1, "Rooms 2's states: a poll's answer sent before the last applied not applied");
+			check(o.room2_test_state(st(6, 2), 1000) && o.room2()->pos == 2, "Rooms 2's states: the same age again applied");
+			check(o.room2_test_state(st(7, 1), 100) && o.room2()->pos == 1, "Rooms 2's states: a higher match number wins over an older time");
+			check(o.room2_test_state(st(7, 3, R"(,"seq":10)"), 900) && o.room2()->pos == 3 && !o.room2_test_state(st(7, 1, R"(,"seq":9)"), 5000) && o.room2()->pos == 3,
+			      "Rooms 2's states: the lobby's seq, when it sends one, decides");
+			check(o.room2_test_state(st(8, 2, R"(,"seq":4)"), 5000) && o.room2()->pos == 2 && o.room2_test_state(st(8, 1, R"(,"seq":5)"), 5000) && o.room2()->pos == 1,
+			      "Rooms 2's states: a lower seq with a higher match number applied (a lobby's seq that went back: never frozen on an old view)");
+			check(!o.room2_test_state(R"({"closed":true})", 6000) && !o.in_room2(), "Rooms 2's states: {closed:true} ends the membership");
+			o.set_room2_test("");
+			// (this player's own place among the READY ones by its READY as asked, not the line's as the lobby last had it)
+			o.set_room2_test(head + R"("table":{"a":{"name":"AKIRAFAN","country":"JP"},"b":{"name":"LAUCHAN","country":"KR"},"phase":"PLAYING","streak":1,"holder":"a","n":3,"last":null},)"
+			                 R"("line":[{"name":"PAIPAI","country":"US","ready":false},{"name":"MRFINSTER","country":"GB","ready":false}],"you":{"mid":"x","pos":2,"ready":false},"ready":null,"watch":"KXQ4M7"})");
+			check(o.room2()->ready_place() == 0, "Rooms 2: AWAY: no place among the READY ones");
+			o.room2_set_ready(true);
+			check(o.room2()->me_ready && o.room2()->ready_place() == 1, "Rooms 2: READY asked, the one before AWAY: next to play by its own READY");
+			o.set_room2_test("");
+		}
+		o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)" + table +
+		                 R"(,"line":[{"name":"PAIPAI","country":"US"}],"you":{"mid":"x","pos":-1,"watcher":true,"misses":0},"watchers":1,"ready":null,"watch":"KXQ4M7"})");
+		again();
+		check(o.room2()->watcher && o.room2()->pos == -1, "Rooms 2: Leave line: watching, no place in the line");
+		shot("room2_watcher.png", w, h);
+		o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"","listed":false,"locked":false,"ready_ms":15000,"owner":true},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":null,"phase":"SOLO","streak":0,"holder":"a","n":0,"last":null},"line":[],"you":{"mid":"x","pos":0,"side":"a","misses":0},"ready":null,"watch":"KXQ4M7"})");
+		again();
+		shot("room2_alone.png", w, h);
+		room2_clear("room2_alone.png");
+		{   // the line as one long column: which rows a line shows (all that fit; past that the first ones, "... n more",
+			// this player's own row and a count after it)
+			auto rows = [](int n, int pos) { std::string t; for (int i : room2_line_rows(n, pos, ROOM2_LINE_ROWS)) t += (t.empty() ? "" : ",") + std::to_string(i < 0 ? i : i + 1); return t; };
+			check(rows(2, 1) == "1,2" && rows(15, 15) == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "Rooms 2's line: all of a line that fits");
+			check(rows(32, 0) == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,-18", ("Rooms 2's line: 32, at the table: the first 14, 18 more (" + rows(32, 0) + ")").c_str());
+			check(rows(20, 3) == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,-6", ("Rooms 2's line: 3rd of 20: the first 14 (" + rows(20, 3) + ")").c_str());
+			check(rows(20, 17) == "1,2,3,4,5,6,7,8,9,10,11,12,-4,17,-3", ("Rooms 2's line: 17th of 20: the first 12, 4 more, this player's, 3 more (" + rows(20, 17) + ")").c_str());
+			check(rows(32, 32) == "1,2,3,4,5,6,7,8,9,10,11,12,13,-18,32", ("Rooms 2's line: last of 32 (" + rows(32, 32) + ")").c_str());
+			check(rows(20, 19) == "1,2,3,4,5,6,7,8,9,10,11,12,-6,19,20", ("Rooms 2's line: 19th of 20: the last shown, not \"1 more\" (" + rows(20, 19) + ")").c_str());
+			bool all_ok = true;
+			for (int fit = ROOM2_LINE_ROWS; fit <= 34 && all_ok; fit++)   // (15 rows at 720 dp to more than a 32-line in a tall window)
+				for (int n = 1; n <= 32 && all_ok; n++)
+					for (int pos = 0; pos <= n; pos++) {
+						const std::vector<int> v = room2_line_rows(n, pos, fit);
+						int seen = 0, at = -1;
+						bool mine = pos == 0, fits = int(v.size()) <= fit && (n <= fit ? int(v.size()) == n : int(v.size()) == fit), order = true;
+						for (int i : v) { seen += i < 0 ? -i : 1; mine = mine || i == pos - 1; fits = fits && i != -1; if (i >= 0) { order = order && i > at; at = i; } }
+						if (seen != n || !mine || !fits || !order) {
+							std::string t;
+							for (int i : v) t += (t.empty() ? "" : ",") + std::to_string(i < 0 ? i : i + 1);
+							check(false, ("Rooms 2's line: " + std::to_string(n) + ", at " + std::to_string(pos) + ", " + std::to_string(fit) + " rows: " + t).c_str());
+							all_ok = false;
+							break;
+						}
+					}
+			check(all_ok, "Rooms 2's line: every length to 32, every place, 15 to 34 rows: each one shown or counted, in order, this player's row shown, the rows all used, no \"1 more\"");
+			check(room2_line_fit(720) == 15 && room2_line_fit(800) == 17 && room2_line_fit(960) == 23 && room2_line_fit(1024) == 25,
+			      "Rooms 2's line: 15 rows at 720 dp tall, 17 at 800 (16:10), 23 at 960 (4:3), 25 at 1024 (5:4)");
+			// the line fills the page's height: as many rows as fit (room2_line_fit), the last one and "n watching" over the
+			// help, the help in the page; under the line no more space than the help's place and two rows' (fixed rows
+			// left a 4:3 window's bottom third empty)
+			auto fills = [&](const char *name, int n) {
+				const float dp = std::min(float(h) / 720.0f, float(w) / 1280.0f);
+				const std::vector<game_menu::box> rows = gm.boxes("r2row"), watch = gm.boxes("r2watch"), help = gm.boxes("r2help"), right = gm.boxes("r2right");
+				const int want = std::min(n, room2_line_fit(gm.height_dp()));
+				std::string why;
+				if (int(rows.size()) != want) why = std::to_string(rows.size()) + " rows, not " + std::to_string(want);
+				else if (right.size() != 1 || help.size() != 1) why = "no line's column or no help";
+				else {
+					const float bottom = watch.empty() ? rows.back().y1 : watch.back().y1;
+					if (bottom > help[0].y0 + 1) why = "the line over its help";
+					else if (n > want && help[0].y0 - bottom > 2 * 28 * dp + 60 * dp) why = "space left under the line (" + std::to_string(int((help[0].y0 - bottom) / dp)) + " dp)";
+					else if (help[0].y1 > right[0].y1 + 1) why = "the help past the page's bottom";
+				}
+				check(why.empty(), (std::string(name) + ": the line fills the page, " + std::to_string(rows.size()) + " rows at " + std::to_string(w) + "x" + std::to_string(h) + (why.empty() ? "" : ": " + why)).c_str());
+			};
+			// the pages: a long line (20, READY and AWAY mixed, this player 17th, below what fits), the longest the lobby
+			// has (32, this player at the table, the creator), a short one (1, 2), a watcher with others watching
+			const char *names[] = { "SEOULKICK", "DENVERDAN", "PAIPAI", "JACKYB", "WWWWWWWWWW", "SARAHB", "KAGEMARU", "LIONR", "WOLFH", "JEFFRY", "SHUNDI", "LAUCHAN",
+			                        "AOI", "TAKAKI", "VANESSA", "BRADBURN", "MRFINSTER", "GOH", "LEIFEI", "ELBLAZE", "JANET", "TAKAYUKI", "ROOKIE", "AKIRA2", "KUMACHAN",
+			                        "DURALFAN", "SIBA", "KAGE2", "PAI2", "LAU2", "OHSUMI", "LASTONE" };
+			const char *countries[] = { "KR", "US", "HK", "FR", "AU", "GB", "JP", "DE", "CA", "", "CN", "TW", "JP", "JP", "BR", "US", "GB", "JP", "CN", "ES", "US", "JP",
+			                            "IT", "PL", "JP", "RU", "TR", "JP", "HK", "CN", "JP", "NZ" };
+			auto line = [&](int n, int me, const std::string &you) {
+				std::string l = "\"line\":[";
+				for (int i = 0; i < n; i++) {
+					const std::string nm = i + 1 == me ? "MRFINSTER" : names[i] == std::string("MRFINSTER") ? "TEKKEN" : names[i];
+					l += std::string(i ? "," : "") + "{\"name\":\"" + nm + "\",\"country\":\"" + countries[i] + "\",\"ready\":" + ((i + 1 == me ? you.find("\"ready\":false") != std::string::npos : i % 4 == 1 || i % 7 == 5) ? "false" : "true") + "}";
+				}
+				return l + "]," + you;
+			};
+			const std::string room = R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},)";
+			o.set_room2_test(room + table + "," + line(20, 17, R"("you":{"mid":"x","pos":17,"ready":true},"watchers":4,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			check(o.room2()->line.size() == 20 && o.room2()->pos == 17, "Rooms 2: a long line, this player 17th of 20");
+			settle_check("room2_line_long.png", w, h);
+			shot("room2_line_long.png", w, h);
+			room2_clear("room2_line_long.png");
+			fills("room2_line_long.png", 20);
+			o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"WWWWWWWWWWWWWWWW","listed":true,"locked":false,"ready_ms":15000,"owner":true},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":{"name":"WWWWWWWWWW","country":"AU"},"phase":"PLAYING","streak":12,"holder":"b","n":40,"last":null},)" +
+			                 line(32, 0, R"("you":{"mid":"x","pos":0,"side":"a","ready":true},"watchers":2,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			settle_check("room2_line_32.png", w, h);
+			shot("room2_line_32.png", w, h);
+			room2_clear("room2_line_32.png");
+			fills("room2_line_32.png", 32);
+			{   // the streak beside its holder's name, short, the longest name: on the name's line, in the card, after the name
+				const std::vector<game_menu::box> st = gm.boxes("r2st"), sn = gm.boxes("r2sn"), card = gm.boxes("r2card");
+				bool ok = st.size() == 1 && sn.size() == 2 && card.size() == 1;
+				if (ok) ok = st[0].x0 >= sn[1].x1 - 1 && st[0].x1 <= card[0].x1 - 1 && st[0].y0 >= sn[1].y0 - 1 && st[0].y1 <= sn[1].y1 + 1;
+				check(ok, "Rooms 2's table: the streak (12) beside the longest name, on its line, inside the card");
+				// the longest streak (the lobby's 9999 at most) beside the longest name: the streak whole in the card, after the
+				// name; a language too long for both, the name cut short ("..."), never under it or over it
+				o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":{"name":"WWWWWWWWWW","country":"AU"},"phase":"PLAYING","streak":9999,"holder":"b","n":40,"last":null},)" +
+				                 line(3, 0, R"("you":{"mid":"x","pos":0,"side":"a","ready":true},"watchers":0,"ready":null,"watch":"KXQ4M7"})"));
+				again();
+				shot("room2_streak_long.png", w, h);
+				room2_clear("room2_streak_long.png");
+				const std::vector<game_menu::box> st2 = gm.boxes("r2st"), sn2 = gm.boxes("r2sn"), card2 = gm.boxes("r2card");
+				ok = st2.size() == 1 && sn2.size() == 2 && card2.size() == 1 && st2[0].x0 >= sn2[1].x1 - 1 && st2[0].x1 <= card2[0].x1 - 1 && st2[0].y0 >= sn2[1].y0 - 1 && st2[0].y1 <= sn2[1].y1 + 1;
+				check(ok, "Rooms 2's table: the longest streak (9999) beside the longest name, on its line, inside the card");
+			}
+			// a line of 32, this player 27th, below the fold: the first ones, "... n more", this player's row, "... n more"; at
+			// the table the longest name with its 3 WINS beside it
+			const std::string long_table = R"("table":{"a":{"name":"AKIRAFAN","country":"JP"},"b":{"name":"WWWWWWWWWW","country":"AU"},"phase":"PLAYING","streak":3,"holder":"b","n":5,"last":null})";
+			o.set_room2_test(room + long_table + "," + line(32, 27, R"("you":{"mid":"x","pos":27,"ready":true},"watchers":3,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			settle_check("room2_line_32_fold.png", w, h);
+			shot("room2_line_32_fold.png", w, h);
+			room2_clear("room2_line_32_fold.png");
+			fills("room2_line_32_fold.png", 32);
+			{
+				const std::vector<int> v = room2_line_rows(32, 27, room2_line_fit(gm.height_dp()));
+				check(room2_line_fit(gm.height_dp()) >= 32 || (std::find(v.begin(), v.end(), 26) != v.end() && v.back() == -5), "Rooms 2's line: 27th of 32 below the fold: this player's row, then 5 more");
+			}
+			if (w * 3 <= h * 4) check(true, "Rooms 2's line: (a window 4:3 or taller already: not made taller)");
+			else {   // the window made 4:3 with the page open (a corner dragged): the page made again for it, more rows
+				const int was = int(gm.boxes("r2row").size());
+				SDL_SetWindowSize(win, w, w * 3 / 4);
+				for (int i = 0; i < 4; i++) { SDL_PumpEvents(); shot("", w, w * 3 / 4); SDL_Delay(20); }
+				const int now = int(gm.boxes("r2row").size()), want = std::min(32, room2_line_fit(gm.height_dp()));
+				check(now == want && now > was, ("Rooms 2's line: the window made 4:3 with the page open: " + std::to_string(was) + " rows, then " + std::to_string(now) + " (" + std::to_string(want) + " fit)").c_str());
+				room2_clear("room2_line_32_fold (made 4:3)");
+				SDL_SetWindowSize(win, w, h);
+				for (int i = 0; i < 4; i++) { SDL_PumpEvents(); shot("", w, h); SDL_Delay(20); }
+				check(int(gm.boxes("r2row").size()) == was, "Rooms 2's line: and back: as many rows as before");
+			}
+			o.set_room2_test(room + table + "," + line(24, 3, R"("you":{"mid":"x","pos":3,"ready":false},"watchers":0,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			shot("room2_line_top.png", w, h);
+			room2_clear("room2_line_top.png");
+			o.set_room2_test(room + table + "," + line(1, 1, R"("you":{"mid":"x","pos":1,"ready":true},"watchers":0,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			shot("room2_line_short1.png", w, h);
+			room2_clear("room2_line_short1.png");
+			o.set_room2_test(room + table + "," + line(2, 2, R"("you":{"mid":"x","pos":2,"ready":true},"watchers":1,"ready":{"pos":1,"deadline_ms":3000,"you":false},"watch":"KXQ4M7"})"));
+			again();
+			shot("room2_line_short2.png", w, h);
+			room2_clear("room2_line_short2.png");
+			o.set_room2_test(room + table + "," + line(6, 0, R"("you":{"mid":"x","pos":-1,"watcher":true},"watchers":4,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			shot("room2_line_watcher.png", w, h);
+			room2_clear("room2_line_watcher.png");
+			// GET READY (this player next, its 3 s) with the longest status chip
+			o.set_room2_test(room + table + "," + line(9, 1, R"("you":{"mid":"x","pos":1,"ready":true},"watchers":0,"ready":{"pos":1,"deadline_ms":3000,"you":true},"watch":"KXQ4M7"})"));
+			again();
+			shot("room2_line_turn.png", w, h);
+			room2_clear("room2_line_turn.png");
+			// a note with the page open: in the line's column where its help is, not over the page; the longest note
+			o.set_room2_test(room + table + "," + line(20, 17, R"("you":{"mid":"x","pos":17,"ready":true},"watchers":4,"ready":null,"watch":"KXQ4M7"})"));
+			again();
+			gm.toast(tr::line(tr::THIS_MATCH, { { "terms", tr::line(tr::TERM_NORMAL_FIGHTERS_OLD) } }).str(), 6);
+			for (int i = 0; i < 6; i++) { shot("", w, h); SDL_Delay(40); }
+			shot("room2_line_note.png", w, h);
+			room2_clear("room2_line_note.png");
+			gm.toast(tr::line(tr::ROOM2_AWAY_SAID).str(), 6);
+			shot("room2_line_note2.png", w, h);
+			room2_clear("room2_line_note2.png");
+			gm.toast("");
+			// a notice's card (Starting the match: a watcher catching up) with the page open: its words in the same place, not
+			// a card over the page
+			gm.set_notice(tr::NOTICE_STARTING, tr::fill(tr::WATCH_CATCHING_UP, { { "pct", "54" } }));
+			for (int i = 0; i < 3; i++) { shot("", w, h); SDL_Delay(20); }
+			shot("room2_line_notice.png", w, h);
+			room2_clear("room2_line_notice.png");
+			gm.set_notice("");
+			// entering (the lobby not answered yet)
+			o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"FRIDAY FIGHTS","listed":true,"locked":false,"ready_ms":15000,"owner":false},"entering":true})");
+			again();
+			shot("room2_entering.png", w, h);
+			room2_clear("room2_entering.png");
+		}
+		o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"","listed":false,"locked":false,"ready_ms":15000,"owner":true},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":null,"phase":"SOLO","streak":0,"holder":"a","n":0,"last":null},"line":[],"you":{"mid":"x","pos":0,"side":"a","misses":0},"ready":null,"watch":"KXQ4M7"})");
+		again();
+		const int settings_row = 2;   // (READY, COPY CODE, then ROOM SETTINGS; the selection kept from the page before, by id)
+		gm.select_row(settings_row);
+		key(SDL_SCANCODE_RETURN);
+		check(top() == tr::ROOM2_SETTINGS.c_str(), "Rooms 2: the creator's Room settings");
+		{   // the creator's settings and rules not taken by the lobby: only the newest of each kind sent again (OwnerAsks)
+			OwnerAsks q;
+			OwnerAsks::Ask a;
+			const int a1 = q.sent("rules"), b1 = q.sent("rules");   // (pressed twice, the lobby unreachable: both fail)
+			const bool old_again = q.failed("rules", "A", a1, 1, 0), new_again = q.failed("rules", "B", b1, 1, 0);
+			check(!old_again && new_again && q.again.size() == 1 && !q.due(2999, a) && q.due(3000, a) && a.body == "B",
+			      "Rooms 2's settings: pressed twice, both failing: only the newer sent again");
+			OwnerAsks r;
+			const int a2 = r.sent("rules");
+			r.sent("rules");   // (B taken by the lobby; A's failure comes after it)
+			check(!r.failed("rules", "A", a2, 1, 0) && r.again.empty(), "Rooms 2's settings: A failing after B was taken: never sent again over B");
+			OwnerAsks t;
+			const int s1 = t.sent("settings"), r1 = t.sent("rules");
+			check(t.failed("settings", "S", s1, 1, 0) && t.failed("rules", "R", r1, 1, 0) && t.again.size() == 2, "Rooms 2's settings: settings and rules each their own newest");
+			int tries = 1, sends = 1;
+			OwnerAsks u;
+			int seq = u.sent("rules");
+			while (u.failed("rules", "R", seq, tries, 0) && u.due(1e9, a)) { seq = u.sent("rules"); tries = a.tries + 1; sends++; }
+			check(sends == OwnerAsks::TRIES, ("Rooms 2's settings: a change that keeps failing sent " + std::to_string(sends) + " times in all, then given up").c_str());
+		}
+
+		shot("room2_settings.png", w, h);
+		{   // the rows: the room's rules as the lobby has them, not this player's saved ones (a change the lobby didn't take, or
+			// a room made with others): the winner's side, random fighters and the players (this game has no Dural, Customize
+			// nor stage select). A change: the room's with that one changed, kept as this player's
+			check(gm.row_count() == 7 && gm.row_value(4) == std::string(tr::OFF) && gm.row_value(1) == std::string(tr::OFF) && gm.row_value(2) == std::string(tr::OFF) && gm.row_value(3) == std::string(tr::ROOM2_NO_LIMIT),
+			      "Rooms 2's settings: 7 rows, the side, random fighters (Off), the players and the winner's character (Off) as the room's");
+			const bool side0 = s.rule_side;
+			o.set_room2_test(R"({"code":"KXQ4M7","room":{"name":"","listed":false,"locked":false,"ready_ms":15000,"owner":true,"rules":{"side":true,"dural":false,"custom":false,"max":4,"stage":true,"random":true}},"table":{"a":{"name":"MRFINSTER","country":"GB"},"b":null,"phase":"SOLO","streak":0,"holder":"a","n":0,"last":null},"line":[],"you":{"mid":"x","pos":0,"side":"a","misses":0},"ready":null,"watch":"KXQ4M7"})");
+			gm.refresh();
+			check(gm.row_value(1) == std::string(tr::ON) && gm.row_value(2) == std::string(tr::ON) && gm.row_value(3) == "4" && s.rule_side == side0,
+			      "Rooms 2's settings: the room's rules shown (side On, random On, 4 players), the saved ones left alone");
+			gm.select_row(3);
+			key(SDL_SCANCODE_RIGHT);
+			check(gm.row_value(3) == "5" && o.room2()->rule_max == 5 && o.room2()->rule_side && o.room2()->rule_random && s.rule_max == 0 && !s.rule_side,
+			      "Rooms 2's settings: Players 4 to 5: the room's side and random kept, never this player's saved ones");
+			gm.select_row(2);
+			key(SDL_SCANCODE_RIGHT);
+			check(gm.row_value(2) == std::string(tr::OFF) && !s.rule_random && o.room2()->rule_random == false, "Rooms 2's settings: random fighters On to Off");
+			s.rule_side = false; s.rule_max = 0; s.rule_random = false;
+		}
+		settle_check("room2_settings.png", w, h);
+		for (int row : { 0, 1 }) {   // (each row's help, Close the room's the longest)
+			gm.select_row(row);
+			for (int i = 0; i < 8; i++) { shot("", w, h); SDL_Delay(40); }
+			shot(row == 0 ? "room2_settings_listed.png" : "room2_settings_close.png", w, h);
+		}
+		gm.pop();
+		o.set_room2_test("");
+		check(!o.in_room2(), "Rooms 2: out of the room");
+		gm.close();
+	}
 		std::string url;
 		links::take(dir.string(), url);
 		check(pid_in() == long(getpid()), "the first gone: the second takes its place");
